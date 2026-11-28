@@ -39,10 +39,23 @@ final class DiscoveryManager: NSObject {
     /// 启动发现（Bonjour 发布 + 浏览 + UDP 监听）。
     /// 可重复调用：先清理旧通道，避免定时器与 NWListener 叠加。
     func start() {
-        stop()
-        publishBonjour()
-        browseBonjour()
-        startUdpListen()
+        start(fullRestart: true)
+    }
+
+    /// - Parameter fullRestart: true 时销毁全部通道后重建（权限变化 / 本机 IP 变化必须走这条）；
+    ///   false 时保留已解析的 NetService 与浏览器，仅补齐缺失通道。
+    ///   手动刷新走 false，避免 resolve(withTimeout: 5.0) 重新取地址期间设备被 sweepExpired 清掉。
+    private func start(fullRestart: Bool) {
+        if fullRestart { stop() }
+        if publishedService == nil { publishBonjour() }
+        if browser == nil { browseBonjour() }
+        if udpListener == nil { startUdpListen() }
+        ensureUdpTimer()
+    }
+
+    /// UDP 宣告定时器只创建一次；刷新时复用，避免多个定时器叠加放大广播频率。
+    private func ensureUdpTimer() {
+        guard udpTimer == nil else { return }
         udpTimer = Timer.scheduledTimer(withTimeInterval: Double(DISCOVER_INTERVAL_MS) / 1000.0, repeats: true) { [weak self] _ in
             self?.announceUdp()
         }
@@ -50,7 +63,7 @@ final class DiscoveryManager: NSObject {
 
     /// iOS 14+ 本地网络权限变化后，旧的浏览器/发布器/监听器不会自动恢复，必须重建。
     func restart() {
-        start()
+        start(fullRestart: true)
     }
 
     /// 本机 IP 变化后更新 TXT / UDP 宣告使用的地址（由 AppState 在网络切换时调用）。
@@ -58,9 +71,15 @@ final class DiscoveryManager: NSObject {
         selfDevice = device
     }
 
-    /// 用户手动刷新：重建全部发现通道并立刻广播一次宣告。
+    /// 用户手动刷新：不销毁已解析的 NetService 与浏览器（它们的地址缓存是设备列表的即时来源），
+    /// 只补发 UDP 宣告；Bonjour 浏览器会持续监听服务增删，无需重新 resolve 全部服务。
+    /// 仅当发现通道尚未建立时（例如权限变化后）才退化为完整重建。
     func refresh() {
-        restart()
+        guard publishedService != nil, browser != nil else {
+            restart()
+            return
+        }
+        start(fullRestart: false)
         announceUdp()
     }
 
@@ -292,24 +311,28 @@ extension DiscoveryManager: NetServiceDelegate {
         // 不再 resolve 后立刻 stop：系统会在地址变化时再次回调，
         // 且保留服务实例可让浏览器持续缓存该设备，避免几秒后从列表消失。
         // 服务在 stop()/restart() 时统一清理。
-        guard let txt = sender.txtRecordData(),
-              let infoValue = NetService.dictionary(fromTXTRecord: txt)["info"] else { return }
         // TXT 的 info 值是 base64(UTF8 JSON)，必须先 base64 解码再交给 JSONDecoder；
         // 直接把 base64 字符串当 JSON 解析会恒定失败，导致解析出的设备被丢弃。
-        let jsonData = Data(base64Encoded: infoValue) ?? infoValue
-        guard let info = try? JSONDecoder().decode(MdnsDeviceInfo.self, from: jsonData),
-              info.deviceId != selfDevice.deviceId else { return }
+        // 旧版 Android NSD 不携带 TXT 记录：此时不能丢弃服务，改用解析出的 IPv4 +
+        // 服务名构造兜底 Device，保证向后兼容（platform 标记为 mdns-notxt 便于排查）。
+        var info: MdnsDeviceInfo?
+        if let txt = sender.txtRecordData(),
+           let infoValue = NetService.dictionary(fromTXTRecord: txt)["info"] {
+            let jsonData = Data(base64Encoded: infoValue) ?? infoValue
+            info = try? JSONDecoder().decode(MdnsDeviceInfo.self, from: jsonData)
+        }
 
-        // 从 Bonjour 解析出的地址优先取 IPv4。
-        let ip = resolvedIPv4(of: sender) ?? info.ip
-        guard isUsablePeerIp(ip) else { return }
+        // 从 Bonjour 解析出的地址优先取 IPv4；无 TXT 时只能用解析地址。
+        let ip = resolvedIPv4(of: sender) ?? info?.ip ?? ""
+        let deviceId = info?.deviceId ?? sender.name
+        guard isUsablePeerIp(ip), deviceId != selfDevice.deviceId else { return }
         registry.upsert(Device(
-            deviceId: info.deviceId,
-            deviceName: info.deviceName,
-            deviceType: info.deviceType,
+            deviceId: deviceId,
+            deviceName: info?.deviceName ?? sender.name,
+            deviceType: info?.deviceType ?? .mobile,
             ip: ip,
             tcpPort: sender.port > 0 ? Int(sender.port) : Int(TCP_PORT),
-            platform: info.platform
+            platform: info?.platform ?? "mdns-notxt"
         ))
     }
 

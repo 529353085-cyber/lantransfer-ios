@@ -125,13 +125,21 @@ func connectTcp(
     parameters.allowLocalEndpointReuse = true
     let connection = NWConnection(to: endpoint, using: parameters)
     let link = TcpConnection(connection: connection)
+    // 握手未成功就抛错时，调用方拿不到 link，必须在此主动关闭，避免悬挂连接。
+    var handshakeSucceeded = false
+    defer { if !handshakeSucceeded { link.close() } }
 
     // 等待 ready，带超时。
     try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+        // stateUpdateHandler 与 asyncAfter 位于不同队列：用锁保护 resumed，
+        // 保证判断与置位原子化，避免双重 resume 崩溃。resume 放到锁外执行。
+        let resumeLock = NSLock()
         var resumed = false
         let resumeOnce: (Result<Void, Error>) -> Void = { result in
-            guard !resumed else { return }
+            resumeLock.lock()
+            guard !resumed else { resumeLock.unlock(); return }
             resumed = true
+            resumeLock.unlock()
             switch result {
             case .success: continuation.resume()
             case .failure(let e): continuation.resume(throwing: e)
@@ -169,8 +177,9 @@ func connectTcp(
     )
     try await link.sendMessage(.hello, hello)
 
-    // 等待 HELLO_ACK。
-    let ackEnvelope = try await link.reader.readFrame()
+    // 等待 HELLO_ACK：沿用 TCP 建连的超时预算，避免对端静默时永久挂起。
+    // ByteReader 的超时只取消本次等待者，不会污染连接；上层 runSend 可 catch 并提示。
+    let ackEnvelope = try await link.reader.readFrame(timeoutMs: timeoutMs)
     guard ackEnvelope.type == .helloAck else {
         throw FrameError.invalidFrame("首帧响应必须为 HELLO_ACK")
     }
@@ -179,5 +188,6 @@ func connectTcp(
         throw FrameError.socket(ack.reason ?? "对端拒绝连接")
     }
 
+    handshakeSucceeded = true
     return link
 }

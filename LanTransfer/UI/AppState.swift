@@ -61,7 +61,7 @@ final class AppState: ObservableObject {
         let name = storedAlias.isEmpty ? UIDevice.current.name : storedAlias
         let device = Device(
             deviceId: id, deviceName: name, deviceType: .mobile,
-            ip: AppState.localIPv4() ?? "127.0.0.1", platform: "iOS"
+            ip: AppState.localIPv4() ?? "", platform: "iOS"
         )
         self.selfDevice = device
         self.selfDeviceName = name
@@ -167,13 +167,16 @@ final class AppState: ObservableObject {
 
     /// 视图层 fileImporter 拿到 URL 后回调，发起发送。
     func sendFiles(_ urls: [URL], to device: Device) {
-        guard !device.ip.isEmpty else {
+        // 视图传入的 Device 可能是切 WiFi 前的旧 IP 快照：发送前从 registry 取最新值，
+        // 与聊天 peerDevice(for:) 保持一致；registry 取不到时才回退到传入值。
+        let target = registry.get(device.deviceId) ?? device
+        guard !target.ip.isEmpty else {
             sendFailure("对方设备不在线，请到设备页刷新后重试")
             return
         }
-        chatManager.registerPeer(id: device.deviceId, name: device.displayName)
+        chatManager.registerPeer(id: target.deviceId, name: target.displayName)
         Task {
-            await transferManager.send(urls: urls, to: device)
+            await transferManager.send(urls: urls, to: target)
             records = recordStore.all
         }
     }
@@ -280,9 +283,23 @@ final class AppState: ObservableObject {
         defer { isProbing = false }
         let now = Int64(Date().timeIntervalSince1970 * 1000)
         let stale = devices.filter { now - $0.lastSeen > 2000 && !$0.ip.isEmpty }
-        for device in stale {
-            let alive = await probeTcp(host: device.ip, port: device.tcpPort)
-            if alive { registry.touch(device.deviceId) }
+        guard !stale.isEmpty else { return }
+        // 并发探测：原先串行等待每台设备最多 1s，N 台叠加可达 N 秒，
+        // 期间 6s 过期清理会反复把刚发现的设备从列表移除。
+        await withTaskGroup(of: (String, Bool).self) { group in
+            for device in stale {
+                // 只捕获 Sendable 值，避免把非 Sendable 的 Device 结构体跨 Task 边界传递。
+                let deviceId = device.deviceId
+                let host = device.ip
+                let port = device.tcpPort
+                group.addTask {
+                    (deviceId, await self.probeTcp(host: host, port: port))
+                }
+            }
+            for await (deviceId, alive) in group where alive {
+                // 只做续期，不标记离线：离线判定统一交给 DeviceRegistry.sweepExpired。
+                registry.touch(deviceId)
+            }
         }
     }
 
@@ -443,10 +460,26 @@ final class AppState: ObservableObject {
     /// WiFi 切换 / 重连后本机 IP 可能变化，刷新并重建发现通道，
     /// 否则 mDNS TXT 与 UDP 宣告会持续广播旧地址。
     private func refreshLocalIp() {
-        guard let ip = Self.localIPv4(), ip != selfDevice.ip else { return }
+        guard let ip = Self.localIPv4(), Self.isPublishableLanIp(ip) else {
+            // 网卡瞬断等极端情况下解析可能为 nil：绝不继续对外宣告回环 / 零地址。
+            // 当前 IP 仍有效则保留（上一次已知可达地址）；否则清空为「待刷新」状态，
+            // 等下次解析到有效 LAN 地址再重新发布。
+            guard !Self.isPublishableLanIp(selfDevice.ip) else { return }
+            selfDevice.ip = ""
+            discovery.updateSelfDevice(selfDevice)
+            discovery.restart()
+            return
+        }
+        guard ip != selfDevice.ip else { return }
         selfDevice.ip = ip
         discovery.updateSelfDevice(selfDevice)
         discovery.restart()
+    }
+
+    /// 只允许可跨设备路由的 IPv4 进入 mDNS TXT / UDP 宣告。
+    private static func isPublishableLanIp(_ ip: String) -> Bool {
+        !ip.isEmpty && ip != "0.0.0.0" && !ip.hasPrefix("127.")
+            && !ip.hasPrefix("169.254.") && !ip.contains(":")
     }
 }
 

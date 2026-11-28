@@ -129,15 +129,17 @@ final class ReceiveState {
     }
 
     /// 收到 RESEND_CHUNK 后清除指定块的完成标记（清位屏障）。
+    /// 位图读-改-写全程持同一把锁，与 writeChunk 串行化；
+    /// 否则 RESEND_CHUNK 可能在 writeChunk 刚落盘后用旧位图覆盖，把已完成块清回未完成。
     func markUndone(fileId: String, indices: [Int]) {
         let partPath = targets[fileId]!.partPath
-        guard var bitmap = ResumeManager.read(partPath: partPath) else { return }
         lock.lock()
+        defer { lock.unlock() }
+        guard var bitmap = ResumeManager.read(partPath: partPath) else { return }
         for index in indices where index >= 0 && index < bitmap.done.count {
             bitmap.done[index] = false
         }
         try? ResumeManager.write(bitmap, partPath: partPath)
-        lock.unlock()
     }
 
     /// 校验并终化单个文件：SHA-256 → 文件夹解包或 part 重命名 → 返回最终路径。
