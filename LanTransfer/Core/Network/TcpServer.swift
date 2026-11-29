@@ -40,6 +40,24 @@ final class TcpServer {
         }
     }
 
+    /// 最近一次监听状态，与 _listener 共用 listenerLock 保护。
+    /// AppState 通过 isReady 做幂等判断：监听仍在跑就不再 stop/start，
+    /// 避免 NWListener.cancel() 释放端口未完成时立刻重建触发 NWError 48。
+    private enum ListenerState {
+        case stopped
+        case waiting
+        case ready
+        case failed
+    }
+    private var _listenerState: ListenerState = .stopped
+
+    /// 监听是否已真正就绪。false 包括「尚未启动 / waiting / failed / 已停止」。
+    var isReady: Bool {
+        listenerLock.lock()
+        defer { listenerLock.unlock() }
+        return _listener != nil && _listenerState == .ready
+    }
+
     private let queue = DispatchQueue(label: "com.lantransfer.listen", qos: .userInitiated)
     private let deviceId: String
 
@@ -87,6 +105,7 @@ final class TcpServer {
             return
         }
         _listener = nwListener
+        _listenerState = .waiting
         listenerLock.unlock()
 
         nwListener.stateUpdateHandler = { [weak self, weak nwListener] state in
@@ -94,15 +113,15 @@ final class TcpServer {
             switch state {
             case .ready:
                 // 监听就绪。是否宣告由 AppState 的发现通道负责，这里不重复动作。
-                break
+                self.updateState(.ready, for: nwListener)
             case .waiting(_):
                 // 权限未决定 / 网络切换等瞬态，等待系统后续回调，不视为失败。
-                break
+                self.updateState(.waiting, for: nwListener)
             case .failed(let error):
                 self.handleListenerFailure(nwListener, error: error)
             case .cancelled:
                 // 主动 stop() 导致的取消，属预期路径，不上报错误。
-                break
+                self.updateState(.stopped, for: nwListener)
             @unknown default:
                 break
             }
@@ -130,6 +149,7 @@ final class TcpServer {
             return
         }
         _listener = nil
+        _listenerState = .failed
         let handler = _onError
         listenerLock.unlock()
 
@@ -140,6 +160,14 @@ final class TcpServer {
             object: self,
             userInfo: [TcpServerNotificationKey.message: message]
         )
+    }
+
+    /// 只更新「当前 listener」的状态：旧 listener 的迟到回调不能覆盖新监听状态。
+    private func updateState(_ newState: ListenerState, for listener: NWListener?) {
+        listenerLock.lock()
+        defer { listenerLock.unlock() }
+        guard let listener, listener === _listener else { return }
+        _listenerState = newState
     }
 
     private func handshake(_ link: TcpConnection) async {
@@ -174,6 +202,7 @@ final class TcpServer {
         listenerLock.lock()
         let current = _listener
         _listener = nil
+        _listenerState = .stopped
         listenerLock.unlock()
         current?.cancel()
     }

@@ -2,7 +2,7 @@
 //  ContentView.swift
 //  章鱼快传
 //
-//  主容器：四个标签页，并全局覆盖接收请求弹窗与完成提示。
+//  主容器：五个标签页，并全局覆盖接收请求弹窗与完成提示。
 //
 
 import SwiftUI
@@ -20,6 +20,11 @@ struct ContentView: View {
             TransferView()
                 .tabItem {
                     Label("传输", systemImage: "arrow.left.arrow.right")
+                }
+
+            RecordsView()
+                .tabItem {
+                    Label("记录", systemImage: "clock.arrow.circlepath")
                 }
 
             ChatConversationListView()

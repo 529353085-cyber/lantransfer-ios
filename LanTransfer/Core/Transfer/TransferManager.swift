@@ -62,6 +62,9 @@ final class TransferManager: ObservableObject {
 
     func stopServer() { server.stop() }
 
+    /// TCP 监听是否已就绪（供 AppState 做幂等重建判断，避免无谓 stop/start 触发端口冲突）。
+    var isServerReady: Bool { server.isReady }
+
     // MARK: - 发送入口
 
     func send(

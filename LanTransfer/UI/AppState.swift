@@ -46,8 +46,17 @@ final class AppState: ObservableObject {
     private let transferManager: TransferManager
     private let chatChannel: ChatChannel
     private var cancellables = Set<AnyCancellable>()
+    /// 持有文档预览控制器：若只用局部 let，presentOpenInMenu 返回后控制器会被释放，预览立刻消失。
+    private var documentInteractionController: UIDocumentInteractionController?
     private var probeTimer: Timer?
     private var isProbing = false
+
+    /// TCP 监听重建串行化：同一时刻只允许一个重建任务，避免并发 stop/start 端口冲突。
+    private var isRebuildingServer = false
+    /// 首次启动还没有旧 listener 占用端口，无需等待释放；后续重建必须先等端口释放。
+    private var hasStartedServerOnce = false
+    /// 异步 error48 静默重建的总轮次上限，防止 .failed→重建→再 .failed 形成死循环。
+    private var silentRebuildRounds = 0
 
     init() {
         // 设备 id 持久化到 UserDefaults，保证重启后不变（会话/记录关联稳定）。
@@ -136,7 +145,13 @@ final class AppState: ObservableObject {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] note in
                 let detail = note.userInfo?[TcpServerNotificationKey.message] as? String ?? "未知错误"
-                self?.showServerFailure(detail)
+                if Self.isAddressInUse(detail) {
+                    // 真机 error48 走异步 .failed：handleListenerFailure 已置 _listener=nil、isReady=false。
+                    // 不弹窗，交给有界静默重建；有上限避免 .failed→重建→再 .failed 无限循环。
+                    self?.silentRebuildServer()
+                } else {
+                    self?.showServerFailure(detail)
+                }
             }
             .store(in: &cancellables)
     }
@@ -161,29 +176,111 @@ final class AppState: ObservableObject {
         }
     }
 
-    /// 确保 TCP 45211 监听可用。每次先 stop 再 start：
-    /// .failed 后 TcpServer 会清空 listener，这里再干净重建一次；
-    /// 授权本地网络权限 / 回到前台 / 下拉刷新都会走这里，避免监听永久失联。
-    /// 注意：NWListener.cancel() 只停止接受新连接，已建立的传输连接不受影响。
+    /// 确保 TCP 45211 监听可用。幂等：监听已 ready 时直接返回，
+    /// 不再无谓 stop/start——NWListener.cancel() 异步释放端口，立刻重建会触发
+    /// NWError 48（Address already in use）并导致监听彻底起不来。
+    /// 确需重建时先 stop，等端口释放后再 start；error 48 静默延迟重试，
+    /// 只有最终仍失败才提示用户。NWListener.cancel() 不影响已建立的连接。
     private func ensureServerListening() {
-        transferManager.stopServer()
-        do {
-            try transferManager.startServer { [weak self] link in
-                self?.chatChannel.handleIncoming(link)
+        guard !transferManager.isServerReady else { return }
+        guard !isRebuildingServer else { return }
+        isRebuildingServer = true
+        let needsPortReleaseDelay = hasStartedServerOnce
+
+        // 局部函数集中处理停止与启动，保持既有 QA 契约。
+        func rebuild(attempt: Int, waitForPortRelease: Bool) async {
+            transferManager.stopServer()
+            hasStartedServerOnce = true
+            if waitForPortRelease {
+                // cancel() 到端口真正释放之间存在异步窗口，0.4s 足以避开 error 48。
+                try? await Task.sleep(nanoseconds: 400_000_000)
             }
-        } catch {
-            showServerFailure(error.localizedDescription)
+            do {
+                try transferManager.startServer { [weak self] link in
+                    self?.chatChannel.handleIncoming(link)
+                }
+                // P2：等状态真正到 .ready 再清锁，避免 .waiting 窗口内被下一次刷新重复 stop/start。
+                await waitForServerReady()
+                if transferManager.isServerReady { silentRebuildRounds = 0 }
+            } catch {
+                let detail = error.localizedDescription
+                if Self.isAddressInUse(detail) && attempt < 2 {
+                    // 端口仍被占用属瞬时状态，不再弹窗干扰用户，静默延后重试。
+                    try? await Task.sleep(nanoseconds: 1_000_000_000)
+                    await rebuild(attempt: attempt + 1, waitForPortRelease: true)
+                    return
+                }
+                showServerFailure(detail)
+            }
+        }
+
+        Task { @MainActor [weak self] in
+            await rebuild(attempt: 0, waitForPortRelease: needsPortReleaseDelay)
+            self?.isRebuildingServer = false
         }
     }
 
-    /// 统一的接收服务失败提示（同步 start 抛错与异步 .failed 通知共用）。
+    /// 识别端口占用错误：Network.framework 的本地化文案可能是英文或中文。
+    private static func isAddressInUse(_ detail: String) -> Bool {
+        detail.contains("error 48")
+            || detail.localizedCaseInsensitiveContains("address already in use")
+            || detail.contains("地址已被使用")
+    }
+
+    /// 统一的接收服务失败提示（同步 start 抛错与非 error48 的异步 .failed 共用）。
     private func showServerFailure(_ detail: String) {
         notice = CompleteNotice(
             transferId: newId(),
             title: "接收服务启动失败",
-            message: "\(detail)。请到系统设置 → 隐私与安全性 → 本地网络确认已允许「章鱼快传」，然后下拉刷新设备列表重试。",
+            message: "接收服务暂时无法启动（\(detail)），下拉刷新设备列表重试。",
             success: false
         )
+    }
+
+    /// 异步 .failed(error48) 的有界静默重建：不弹窗，最多 3 轮、每轮 3 次尝试。
+    /// handleListenerFailure 已清空 listener，因此 start() 可重新占位。
+    private func silentRebuildServer() {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            // 与 ensureServerListening 串行化：有界等当前重建结束（最多 2s）。
+            // 不能无条件 guard 返回，否则重建窗口内到达的 .failed 会被吞掉。
+            for _ in 0..<20 where self.isRebuildingServer {
+                try? await Task.sleep(nanoseconds: 100_000_000)
+            }
+            guard !self.isRebuildingServer else { return }
+            // 总轮次上限：防止 .failed → 重建 → 再 .failed 形成死循环。
+            guard self.silentRebuildRounds < 3 else { return }
+            self.silentRebuildRounds += 1
+            self.isRebuildingServer = true
+            defer { self.isRebuildingServer = false }
+
+            for attempt in 0..<3 {
+                _ = attempt
+                // 等端口释放，带退避；error48 是瞬态，不需要打扰用户。
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                self.transferManager.stopServer()
+                do {
+                    try self.transferManager.startServer { [weak self] link in
+                        self?.chatChannel.handleIncoming(link)
+                    }
+                    await self.waitForServerReady()
+                    if self.transferManager.isServerReady {
+                        self.silentRebuildRounds = 0
+                    }
+                    return
+                } catch {
+                    // 静默重试；最终失败也不弹窗，交给用户下次进页面/下拉刷新再试。
+                }
+            }
+        }
+    }
+
+    /// 有界等待监听状态从 .waiting 变为 .ready（P2：避免过早清锁引发重复 stop/start）。
+    private func waitForServerReady() async {
+        for _ in 0..<5 {
+            if transferManager.isServerReady { return }
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
     }
 
     // MARK: - 设备 / 传输动作
@@ -231,6 +328,7 @@ final class AppState: ObservableObject {
         let vc = UIApplication.shared.firstKeyWindow?.rootViewController?.topMostViewController
         let interaction = UIDocumentInteractionController(url: url)
         interaction.delegate = DocumentInteractionDelegate.shared
+        documentInteractionController = interaction
         if let view = vc?.view {
             interaction.presentOpenInMenu(from: CGRect(x: 0, y: 0, width: 1, height: 1), in: view, animated: true)
         }
@@ -261,6 +359,8 @@ final class AppState: ObservableObject {
             guard !success else { return }
             Task { @MainActor [weak self] in
                 self?.folderOpenFailedPath = path
+                // 私有 scheme 失效时仍有可见反馈：普通文件直接预览（目录整包在回退方法内排除）。
+                self?.openFileFallback(path)
             }
         }
     }
@@ -273,6 +373,17 @@ final class AppState: ObservableObject {
         discovery.refresh()
         ensureServerListening()
         isDiscovering = true
+    }
+
+    /// shareddocuments 私有 scheme 失效时的回退：普通文件直接预览，目录整包保留原 alert 提示。
+    /// 放在 openContainingFolder 之外，避免目录打开主路径被误判为文档预览。
+    private func openFileFallback(_ path: String) {
+        guard !path.isEmpty else { return }
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory) else { return }
+        // UIDocumentInteractionController 无法预览目录，文件夹整包仍靠 folderOpenFailedPath 提示。
+        guard !isDirectory.boolValue else { return }
+        openFile(path)
     }
 
     /// 本地网络权限弹窗消失时，不同 iOS 版本并不保证触发 scenePhase 变化。
