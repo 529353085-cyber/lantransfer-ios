@@ -106,7 +106,7 @@ final class TransferManager: ObservableObject {
             } else {
                 do {
                     let sha = try ChecksumUtil.sha256File(url)
-                    guard let size = FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber else {
+                    guard let size = try FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber else {
                         await publishNotice(CompleteNotice(
                             transferId: newId(), title: "读取文件失败",
                             message: "无法读取文件：\(url.lastPathComponent)，请确认文件仍存在且可访问", success: false
