@@ -129,6 +129,16 @@ final class AppState: ObservableObject {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] in self?.settings = $0 }
             .store(in: &cancellables)
+
+        // TcpServer 在私有 queue 上上报监听失败（含本地网络权限未决定的情况），
+        // 必须切回 MainActor 所在的主队列再更新 @Published notice。
+        NotificationCenter.default.publisher(for: .lanTransferServerDidFail)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] note in
+                let detail = note.userInfo?[TcpServerNotificationKey.message] as? String ?? "未知错误"
+                self?.showServerFailure(detail)
+            }
+            .store(in: &cancellables)
     }
 
     private func startServices() {
@@ -137,22 +147,10 @@ final class AppState: ObservableObject {
         transferManager.onChatConnection = { [weak self] link in
             self?.chatChannel.handleIncoming(link)
         }
-        do {
-            try transferManager.startServer(chatHandler: { [weak self] link in
-                self?.chatChannel.handleIncoming(link)
-            })
-        } catch {
-            // 监听失败（例如端口占用）时提示，发现与发送仍可用。
-            Task { @MainActor [weak self] in
-                self?.notice = CompleteNotice(
-                    transferId: newId(), title: "服务启动失败",
-                    message: "无法监听 \(TCP_PORT) 端口：\(error.localizedDescription)", success: false
-                )
-            }
-        }
+        ensureServerListening()
         // TCP 监听就绪后再对外宣告，避免对端发现后立刻建连被拒。
         // 首次启动即处于「本地网络权限未决定」状态；授权弹窗结束后由
-        // handleAppActive() / refreshDevices() 重建发现通道。
+        // handleAppActive() / refreshDevices() 同时重建发现通道和 TCP 监听。
         discovery.start()
         isDiscovering = true
         scheduleEarlyDiscoveryRetries()
@@ -161,6 +159,31 @@ final class AppState: ObservableObject {
         for device in registry.devices {
             chatManager.registerPeer(id: device.deviceId, name: device.displayName)
         }
+    }
+
+    /// 确保 TCP 45211 监听可用。每次先 stop 再 start：
+    /// .failed 后 TcpServer 会清空 listener，这里再干净重建一次；
+    /// 授权本地网络权限 / 回到前台 / 下拉刷新都会走这里，避免监听永久失联。
+    /// 注意：NWListener.cancel() 只停止接受新连接，已建立的传输连接不受影响。
+    private func ensureServerListening() {
+        transferManager.stopServer()
+        do {
+            try transferManager.startServer { [weak self] link in
+                self?.chatChannel.handleIncoming(link)
+            }
+        } catch {
+            showServerFailure(error.localizedDescription)
+        }
+    }
+
+    /// 统一的接收服务失败提示（同步 start 抛错与异步 .failed 通知共用）。
+    private func showServerFailure(_ detail: String) {
+        notice = CompleteNotice(
+            transferId: newId(),
+            title: "接收服务启动失败",
+            message: "\(detail)。请到系统设置 → 隐私与安全性 → 本地网络确认已允许「章鱼快传」，然后下拉刷新设备列表重试。",
+            success: false
+        )
     }
 
     // MARK: - 设备 / 传输动作
@@ -243,10 +266,12 @@ final class AppState: ObservableObject {
     }
 
     func refreshDevices() {
-        // 重建 Bonjour 发布/浏览与 UDP 监听，并立刻广播一次宣告。
-        // 用户在系统「本地网络」弹窗点允许后再点刷新即可恢复发现。
+        // 重建 Bonjour 发布/浏览与 UDP 监听，并立刻广播一次宣告；
+        // 同时重建 TCP 监听——此前只重建发现通道，监听失败后对端始终连不上。
+        // 用户在系统「本地网络」弹窗点允许后再点刷新即可恢复发现与接收。
         refreshLocalIp()
         discovery.refresh()
+        ensureServerListening()
         isDiscovering = true
     }
 
@@ -260,6 +285,8 @@ final class AppState: ObservableObject {
                 try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
                 self?.refreshLocalIp()
                 self?.discovery.restart()
+                // 权限弹窗点「允许」后 TCP 监听也需重建，否则任何端连 iOS 都超时。
+                self?.ensureServerListening()
             }
         }
     }
@@ -339,6 +366,8 @@ final class AppState: ObservableObject {
     func handleAppActive() {
         refreshLocalIp()
         discovery.restart()
+        // 回前台是权限授权后的主要恢复路径，监听也必须一并重建。
+        ensureServerListening()
         isDiscovering = true
         for device in registry.devices {
             chatManager.registerPeer(id: device.deviceId, name: device.displayName)

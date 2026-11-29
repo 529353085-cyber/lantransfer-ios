@@ -242,6 +242,45 @@ struct HelloPayload: Codable {
     var purpose: String? = nil
     /// 能力协商，如 ['CHAT']。
     var features: [String] = []
+
+    enum CodingKeys: String, CodingKey {
+        case deviceId, channel, transferId, fileId, chunkIndex, purpose, features
+    }
+
+    /// 保留成员初始化器语义。自定义 init(from:) 后 Swift 不再合成成员初始化器，
+    /// 这里显式声明，保证既有 7 参数构造调用点（TcpConnection.swift 发送 HELLO）不变。
+    init(
+        deviceId: String,
+        channel: Channel,
+        transferId: String? = nil,
+        fileId: String? = nil,
+        chunkIndex: Int? = nil,
+        purpose: String? = nil,
+        features: [String] = []
+    ) {
+        self.deviceId = deviceId
+        self.channel = channel
+        self.transferId = transferId
+        self.fileId = fileId
+        self.chunkIndex = chunkIndex
+        self.purpose = purpose
+        self.features = features
+    }
+
+    /// 容错解码：合成 init(from:) 对"非 Optional 且带默认值"的字段（features）
+    /// 在 key 缺失时会抛 keyNotFound，而不会使用默认值。桌面文件/数据首帧的
+    /// HELLO 不带 features，故统一用 decodeIfPresent 兜底为 []，与协议契约
+    /// （features 缺省为空）及 Android kotlinx.serialization 的缺省填充行为一致。
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.deviceId = try container.decode(String.self, forKey: .deviceId)
+        self.channel = try container.decode(Channel.self, forKey: .channel)
+        self.transferId = try container.decodeIfPresent(String.self, forKey: .transferId)
+        self.fileId = try container.decodeIfPresent(String.self, forKey: .fileId)
+        self.chunkIndex = try container.decodeIfPresent(Int.self, forKey: .chunkIndex)
+        self.purpose = try container.decodeIfPresent(String.self, forKey: .purpose)
+        self.features = try container.decodeIfPresent([String].self, forKey: .features) ?? []
+    }
 }
 
 struct HelloAckPayload: Codable {
@@ -255,6 +294,36 @@ struct TransferRequestPayload: Codable {
     var totalSize: Int64
     var category: String = "NORMAL"
     var chatMsgId: String? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case transferId, files, totalSize, category, chatMsgId
+    }
+
+    /// 显式成员初始化器（自定义 init(from:) 后 Swift 不再合成成员初始化器）。
+    init(
+        transferId: String,
+        files: [FileMeta],
+        totalSize: Int64,
+        category: String = "NORMAL",
+        chatMsgId: String? = nil
+    ) {
+        self.transferId = transferId
+        self.files = files
+        self.totalSize = totalSize
+        self.category = category
+        self.chatMsgId = chatMsgId
+    }
+
+    /// category 在协议中为可选字段，缺失时兜底为 "NORMAL"，避免 keyNotFound
+    /// 导致整条 TRANSFER_REQUEST 解码失败。
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.transferId = try container.decode(String.self, forKey: .transferId)
+        self.files = try container.decode([FileMeta].self, forKey: .files)
+        self.totalSize = try container.decode(Int64.self, forKey: .totalSize)
+        self.category = try container.decodeIfPresent(String.self, forKey: .category) ?? "NORMAL"
+        self.chatMsgId = try container.decodeIfPresent(String.self, forKey: .chatMsgId)
+    }
 }
 
 struct TransferDecisionPayload: Codable {
@@ -350,6 +419,42 @@ struct ChatMessagePayload: Codable {
     var kind: String = "TEXT"
     var text: String
     var timestamp: Int64
+
+    enum CodingKeys: String, CodingKey {
+        case msgId, fromDeviceId, toDeviceId, conversationId, kind, text, timestamp
+    }
+
+    /// 显式成员初始化器（自定义 init(from:) 后 Swift 不再合成成员初始化器）。
+    init(
+        msgId: String,
+        fromDeviceId: String,
+        toDeviceId: String,
+        conversationId: String,
+        kind: String = "TEXT",
+        text: String,
+        timestamp: Int64
+    ) {
+        self.msgId = msgId
+        self.fromDeviceId = fromDeviceId
+        self.toDeviceId = toDeviceId
+        self.conversationId = conversationId
+        self.kind = kind
+        self.text = text
+        self.timestamp = timestamp
+    }
+
+    /// kind 带默认值 "TEXT"，按协议必发；此处仍用 decodeIfPresent 兜底，
+    /// 防止个别端点缺字段时整条 CHAT_MESSAGE 解码失败。
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.msgId = try container.decode(String.self, forKey: .msgId)
+        self.fromDeviceId = try container.decode(String.self, forKey: .fromDeviceId)
+        self.toDeviceId = try container.decode(String.self, forKey: .toDeviceId)
+        self.conversationId = try container.decode(String.self, forKey: .conversationId)
+        self.kind = try container.decodeIfPresent(String.self, forKey: .kind) ?? "TEXT"
+        self.text = try container.decode(String.self, forKey: .text)
+        self.timestamp = try container.decode(Int64.self, forKey: .timestamp)
+    }
 }
 
 struct ChatImageMeta: Codable {
@@ -368,6 +473,45 @@ struct ChatImagePayload: Codable {
     var transferId: String
     var image: ChatImageMeta
     var timestamp: Int64
+
+    enum CodingKeys: String, CodingKey {
+        case msgId, fromDeviceId, toDeviceId, conversationId, kind, transferId, image, timestamp
+    }
+
+    /// 显式成员初始化器（自定义 init(from:) 后 Swift 不再合成成员初始化器）。
+    init(
+        msgId: String,
+        fromDeviceId: String,
+        toDeviceId: String,
+        conversationId: String,
+        kind: String = "IMAGE",
+        transferId: String,
+        image: ChatImageMeta,
+        timestamp: Int64
+    ) {
+        self.msgId = msgId
+        self.fromDeviceId = fromDeviceId
+        self.toDeviceId = toDeviceId
+        self.conversationId = conversationId
+        self.kind = kind
+        self.transferId = transferId
+        self.image = image
+        self.timestamp = timestamp
+    }
+
+    /// kind 带默认值 "IMAGE"，按协议必发；此处仍用 decodeIfPresent 兜底，
+    /// 防止个别端点缺字段时整条 CHAT_IMAGE 解码失败。
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.msgId = try container.decode(String.self, forKey: .msgId)
+        self.fromDeviceId = try container.decode(String.self, forKey: .fromDeviceId)
+        self.toDeviceId = try container.decode(String.self, forKey: .toDeviceId)
+        self.conversationId = try container.decode(String.self, forKey: .conversationId)
+        self.kind = try container.decodeIfPresent(String.self, forKey: .kind) ?? "IMAGE"
+        self.transferId = try container.decode(String.self, forKey: .transferId)
+        self.image = try container.decode(ChatImageMeta.self, forKey: .image)
+        self.timestamp = try container.decode(Int64.self, forKey: .timestamp)
+    }
 }
 
 struct ChatAckPayload: Codable {

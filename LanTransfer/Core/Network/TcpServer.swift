@@ -11,8 +11,35 @@
 import Foundation
 import Network
 
+/// TCP 监听失败通知。TcpServer 的 stateUpdateHandler 在私有 queue 上回调，
+/// 通过 NotificationCenter 透传给 @MainActor 的 AppState，由其切回主线程提示用户
+/// 并在本地网络权限授权后重建监听（不在 TcpServer 内自动重建，避免失败循环）。
+extension Notification.Name {
+    static let lanTransferServerDidFail = Notification.Name("LanTransferServerDidFail")
+}
+
+enum TcpServerNotificationKey {
+    static let message = "message"
+}
+
 final class TcpServer {
-    private var listener: NWListener?
+    /// listener 的读写跨越 start/stop（MainActor）与 stateUpdateHandler（私有 queue），
+    /// 统一用锁保护；_listener 为实际存储，listener 为加锁访问器。
+    private var _listener: NWListener?
+    private let listenerLock = NSLock()
+    private var listener: NWListener? {
+        get {
+            listenerLock.lock()
+            defer { listenerLock.unlock() }
+            return _listener
+        }
+        set {
+            listenerLock.lock()
+            _listener = newValue
+            listenerLock.unlock()
+        }
+    }
+
     private let queue = DispatchQueue(label: "com.lantransfer.listen", qos: .userInitiated)
     private let deviceId: String
 
@@ -22,24 +49,61 @@ final class TcpServer {
     var onChat: ((TcpConnection) -> Void)?
     /// 收到数据连接（已握手，HELLO 带 transferId/fileId/chunkIndex）。
     var onData: ((TcpConnection) -> Void)?
-    var onError: ((String) -> Void)?
+    /// 监听失败回调（可选）。同样加锁，保证跨线程读写安全。
+    private var _onError: ((String) -> Void)?
+    var onError: ((String) -> Void)? {
+        get {
+            listenerLock.lock()
+            defer { listenerLock.unlock() }
+            return _onError
+        }
+        set {
+            listenerLock.lock()
+            _onError = newValue
+            listenerLock.unlock()
+        }
+    }
 
     init(deviceId: String) {
         self.deviceId = deviceId
     }
 
+    /// 启动监听，幂等：已有 listener 时直接返回。
+    /// 失败后 handleListenerFailure 会把 listener 置 nil，因此本方法可被再次调用重建。
     func start(port: UInt16 = TCP_PORT) throws {
         guard listener == nil else { return }
+        guard let nwPort = NWEndpoint.Port(rawValue: port) else {
+            throw FrameError.invalidFrame("非法 TCP 端口 \(port)")
+        }
         let parameters = NWParameters.tcp
         parameters.allowLocalEndpointReuse = true
-        let nwListener = try NWListener(using: parameters, on: NWEndpoint.Port(rawValue: port)!)
-        self.listener = nwListener
+        let nwListener = try NWListener(using: parameters, on: nwPort)
 
-        nwListener.stateUpdateHandler = { [weak self] state in
+        // 在锁内一次性完成「检查 + 占位」，避免与 stop()/失败回调竞态。
+        listenerLock.lock()
+        guard _listener == nil else {
+            listenerLock.unlock()
+            nwListener.cancel()
+            return
+        }
+        _listener = nwListener
+        listenerLock.unlock()
+
+        nwListener.stateUpdateHandler = { [weak self, weak nwListener] state in
+            guard let self else { return }
             switch state {
+            case .ready:
+                // 监听就绪。是否宣告由 AppState 的发现通道负责，这里不重复动作。
+                break
+            case .waiting(_):
+                // 权限未决定 / 网络切换等瞬态，等待系统后续回调，不视为失败。
+                break
             case .failed(let error):
-                self?.onError?(error.localizedDescription)
-            default:
+                self.handleListenerFailure(nwListener, error: error)
+            case .cancelled:
+                // 主动 stop() 导致的取消，属预期路径，不上报错误。
+                break
+            @unknown default:
                 break
             }
         }
@@ -54,6 +118,28 @@ final class TcpServer {
         }
 
         nwListener.start(queue: queue)
+    }
+
+    /// 监听失败处理（运行在私有 queue）。
+    /// 只处理「当前 listener」的失败：stop() 后的旧 listener 回调必须忽略，
+    /// 否则会把刚重建的新 listener 误清空。清空后 start() 即可重建。
+    private func handleListenerFailure(_ failedListener: NWListener?, error: Error) {
+        listenerLock.lock()
+        guard let failedListener, failedListener === _listener else {
+            listenerLock.unlock()
+            return
+        }
+        _listener = nil
+        let handler = _onError
+        listenerLock.unlock()
+
+        let message = error.localizedDescription
+        handler?(message)
+        NotificationCenter.default.post(
+            name: .lanTransferServerDidFail,
+            object: self,
+            userInfo: [TcpServerNotificationKey.message: message]
+        )
     }
 
     private func handshake(_ link: TcpConnection) async {
@@ -85,7 +171,10 @@ final class TcpServer {
     }
 
     func stop() {
-        listener?.cancel()
-        listener = nil
+        listenerLock.lock()
+        let current = _listener
+        _listener = nil
+        listenerLock.unlock()
+        current?.cancel()
     }
 }

@@ -89,7 +89,7 @@ final class TcpConnection {
     /// 等待对端 FIN（用于 VERIFY 前的 FIN 同步）。
     func waitForEnd() async {
         // 读取一个字节：对端关闭时 readExactly 会收到 SOCKET_END 并抛错。
-        _ = try? await reader.readExactly(1)
+        _ = try? await reader.readExactly(1, timeoutMs: 15_000)
     }
 
     var peerAddress: String {

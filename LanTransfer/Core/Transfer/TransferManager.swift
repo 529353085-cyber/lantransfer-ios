@@ -104,12 +104,26 @@ final class TransferManager: ObservableObject {
                     continue
                 }
             } else {
-                guard let sha = try? ChecksumUtil.sha256File(url),
-                      let size = try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber else { continue }
-                files.append(FileMeta(
-                    fileId: newId(), name: url.lastPathComponent, size: size.int64Value,
-                    sha256: sha, mime: mimeType(for: url), localPath: url.path
-                ))
+                do {
+                    let sha = try ChecksumUtil.sha256File(url)
+                    guard let size = FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber else {
+                        await publishNotice(CompleteNotice(
+                            transferId: newId(), title: "读取文件失败",
+                            message: "无法读取文件：\(url.lastPathComponent)，请确认文件仍存在且可访问", success: false
+                        ))
+                        continue
+                    }
+                    files.append(FileMeta(
+                        fileId: newId(), name: url.lastPathComponent, size: size.int64Value,
+                        sha256: sha, mime: mimeType(for: url), localPath: url.path
+                    ))
+                } catch {
+                    await publishNotice(CompleteNotice(
+                        transferId: newId(), title: "读取文件失败",
+                        message: "无法读取文件：\(url.lastPathComponent)，请确认文件仍存在且可访问（\(error.localizedDescription)）", success: false
+                    ))
+                    continue
+                }
             }
         }
         guard !files.isEmpty else {
