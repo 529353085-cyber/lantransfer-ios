@@ -560,9 +560,12 @@ final class AppState: ObservableObject {
     private static func resolveSaveRoot(from settings: Settings) -> (root: URL?, access: URL?) {
         guard let data = settings.saveDirBookmark else { return (nil, nil) }
         var stale = false
+        // 注意：macOS 专有的安全作用域解析选项在 iOS 上不可用，
+        // iOS 解析只需 .withoutUI；bookmark 自带的 scoping 仍使下面的
+        // startAccessingSecurityScopedResource() 有效。
         guard let url = try? URL(
             resolvingBookmarkData: data,
-            options: [.withSecurityScope, .withoutUI],
+            options: [.withoutUI],
             relativeTo: nil,
             bookmarkDataIsStale: &stale
         ) else { return (nil, nil) }

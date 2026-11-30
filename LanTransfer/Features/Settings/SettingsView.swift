@@ -119,8 +119,10 @@ struct SettingsView: View {
                     }
                     defer { url.stopAccessingSecurityScopedResource() }
                     do {
+                        // 注意：macOS 专有的安全作用域 bookmark 选项在 iOS 上不可用，
+                        // iOS 的 bookmark 天然携带 scoping，options 必须留空，否则 Codemagic 编译失败。
                         let data = try url.bookmarkData(
-                            options: [.withSecurityScope],
+                            options: [],
                             includingResourceValuesForKeys: nil,
                             relativeTo: nil
                         )
