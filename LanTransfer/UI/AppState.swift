@@ -99,9 +99,12 @@ final class AppState: ObservableObject {
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let alias = configuredAlias.isEmpty ? storedAlias : configuredAlias
         let name = alias.isEmpty ? UIDevice.current.name : alias
+        // 注意：Device 成员初始化器参数必须按存储属性声明顺序排列
+        // （deviceId, deviceName, deviceType, ip, tcpPort, platform, lastSeen, online, alias），
+        // alias 是最后一个属性，必须放末尾，否则 Swift 报 "argument 'alias' must precede ..."。
         let device = Device(
-            deviceId: id, deviceName: name, alias: alias, deviceType: .mobile,
-            ip: AppState.localIPv4() ?? "", platform: "iOS"
+            deviceId: id, deviceName: name, deviceType: .mobile,
+            ip: AppState.localIPv4() ?? "", platform: "iOS", alias: alias
         )
         self.selfDevice = device
         self.selfDeviceName = name

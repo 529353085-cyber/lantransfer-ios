@@ -217,9 +217,8 @@ private struct FileImportHostingView: View {
                 appState.sendFiles(urls, to: currentDevice())
             case .failure(let error):
                 appState.reportFileImportFailure(error.localizedDescription)
-            } onCancellation: {
-                appState.reportFileImportFailure("已取消选择文件")
             }
+        }
         .fileImporter(
             isPresented: $showFolderImporter,
             allowedContentTypes: [.folder],
@@ -234,9 +233,8 @@ private struct FileImportHostingView: View {
                 appState.sendFiles([folder], to: currentDevice())
             case .failure(let error):
                 appState.reportFileImportFailure(error.localizedDescription)
-            } onCancellation: {
-                appState.reportFileImportFailure("已取消选择文件夹")
             }
+        }
     }
 
     /// 选择器弹出期间注册表可能已刷新，发送时取最新 IP，避免连到过期地址。
