@@ -12,7 +12,10 @@ import Foundation
 @MainActor
 final class ChatChannel {
     private var connections: [String: TcpConnection] = [:]   // peerId -> 连接
-    private let selfDevice: Device
+    private var selfDevice: Device
+
+    /// 设置页改名后由 AppState 同步，保证聊天 HELLO.deviceName 用最新显示名。
+    func updateSelfDevice(_ device: Device) { selfDevice = device }
     private let chatManager: ChatManager
     private let onIncomingImage: (ChatImagePayload) -> Void
 
@@ -38,7 +41,8 @@ final class ChatChannel {
         let link = try await connectTcp(
             host: peer.ip, port: UInt16(peer.tcpPort > 0 ? peer.tcpPort : Int(TCP_PORT)),
             channel: .control, purpose: "chat",
-            deviceId: selfDevice.deviceId, features: ["CHAT"]
+            deviceId: selfDevice.deviceId, deviceName: selfDevice.displayName,
+            features: ["CHAT"]
         )
         connections[peer.deviceId] = link
         // 启动接收循环。

@@ -7,12 +7,14 @@
 
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 struct SettingsView: View {
     @EnvironmentObject var appState: AppState
 
     @State private var draft: Settings = Settings()
     @State private var showSaved = false
+    @State private var showSaveDirPicker = false
 
     private let chunkOptions = [1, 2, 4, 8, 16]
 
@@ -22,7 +24,7 @@ struct SettingsView: View {
                 Section("设备") {
                     TextField("设备别名", text: $draft.deviceAlias)
                         .onSubmit { hideKeyboard() }
-                    Text("对方设备列表中将显示此别名")
+                    Text("对方设备列表中将显示此别名；点「保存设置」后立即生效")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -56,14 +58,27 @@ struct SettingsView: View {
                 }
 
                 Section("保存位置") {
-                    Text("iOS 保存位置为 App Documents，可通过文件 App 访问")
+                    Text("接收文件保存在此目录；未选择时使用 App Documents。")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
-                    if !draft.saveDir.isEmpty {
-                        Text(draft.saveDir)
+                    if !draft.saveDirDisplayName.isEmpty {
+                        HStack {
+                            Image(systemName: "folder.fill")
+                            Text(draft.saveDirDisplayName)
+                            Spacer()
+                            Button("恢复默认") {
+                                draft.saveDirBookmark = nil
+                                draft.saveDirDisplayName = ""
+                                appState.updateSettings(draft)
+                            }
+                            .font(.caption)
+                        }
+                    } else {
+                        Text("当前：默认（App Documents）")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
+                    Button("选择保存目录") { showSaveDirPicker = true }
                 }
 
                 Section {
@@ -86,6 +101,39 @@ struct SettingsView: View {
             }
             .alert("已保存", isPresented: $showSaved) {
                 Button("好", role: .cancel) {}
+            }
+            .fileImporter(
+                isPresented: $showSaveDirPicker,
+                allowedContentTypes: [.folder],
+                allowsMultipleSelection: false
+            ) { result in
+                switch result {
+                case .success(let urls):
+                    guard let url = urls.first else {
+                        appState.reportFileImportFailure("未返回目录")
+                        return
+                    }
+                    guard url.startAccessingSecurityScopedResource() else {
+                        appState.reportFileImportFailure("无法访问所选目录")
+                        return
+                    }
+                    defer { url.stopAccessingSecurityScopedResource() }
+                    do {
+                        let data = try url.bookmarkData(
+                            options: [.withSecurityScope],
+                            includingResourceValuesForKeys: nil,
+                            relativeTo: nil
+                        )
+                        draft.saveDirBookmark = data
+                        draft.saveDirDisplayName = url.lastPathComponent
+                        // 立即生效，避免用户还需再点「保存设置」。
+                        appState.updateSettings(draft)
+                    } catch {
+                        appState.reportFileImportFailure(error.localizedDescription)
+                    }
+                case .failure(let error):
+                    appState.reportFileImportFailure(error.localizedDescription)
+                }
             }
         }
     }

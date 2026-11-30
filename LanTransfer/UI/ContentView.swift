@@ -61,6 +61,10 @@ struct ContentView: View {
                 if let path = appState.folderOpenFailedPath { appState.openContainingFolder(path) }
                 appState.folderOpenFailedPath = nil
             }
+            Button("复制路径") {
+                UIPasteboard.general.string = appState.folderLocationHint ?? ""
+                appState.folderOpenFailedPath = nil
+            }
             Button("改为预览文件") {
                 if let path = appState.folderOpenFailedPath { appState.openFile(path) }
                 appState.folderOpenFailedPath = nil
@@ -69,7 +73,8 @@ struct ContentView: View {
                 appState.folderOpenFailedPath = nil
             }
         } message: {
-            Text("请到「文件」→「我的 iPhone」→「章鱼快传」查看接收目录，或改为预览该文件。")
+            Text(appState.folderLocationHint
+                ?? "请到「文件」→「我的 iPhone」→「章鱼快传」查看接收目录，或改为预览该文件。")
         }
         // 受支持的目录定位：UIDocumentPickerViewController 替代私有 shareddocuments:// scheme。
         .sheet(isPresented: Binding(
@@ -99,8 +104,8 @@ private struct FolderPickerView: UIViewControllerRepresentable {
 
     func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
         let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.folder], asCopy: false)
-        // App 已开 UIFileSharingEnabled / LSSupportsOpeningDocumentsInPlace，
-        // Documents 目录在「文件」→「我的 iPhone」→「章鱼快传」可见。
+        // directoryURL 只接受 security-scoped URL（bookmark 解析结果）；
+        // AppState 传入的裸沙盒路径会被系统静默忽略（Apple 论坛 718369）。
         picker.directoryURL = directoryURL
         picker.allowsMultipleSelection = false
         picker.delegate = context.coordinator

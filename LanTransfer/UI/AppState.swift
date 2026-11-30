@@ -30,8 +30,16 @@ final class AppState: ObservableObject {
     @Published var folderOpenFailedPath: String? = nil
 
     /// 「所在文件夹」请求：由 ContentView 的 UIDocumentPickerViewController 响应。
-    /// 用受支持 API 替代私有 shareddocuments:// scheme（iOS 14.6+/15+ 只拉起文件 App 不跳转）。
+    /// 必须是 security-scoped URL（bookmark 解析结果），裸沙盒路径会被 directoryURL 静默忽略。
     @Published var folderPickerRequest: URL? = nil
+
+    /// 没有可定位的 scoped 根时，展示相对路径提示（文件App → 我的iPhone → 章鱼快传 → …）。
+    @Published var folderLocationHint: String? = nil
+
+    /// 用户设置的接收根目录（security-scoped bookmark 解析结果）；nil 表示用 App Documents。
+    @Published var resolvedSaveRoot: URL? = nil
+    /// 持有 scoped 访问直到 App 结束，避免 bookmark 解析后权限失效。
+    private var resolvedSaveRootAccess: URL? = nil
 
     /// 仅进行中的任务；终态任务由 TransferManager 延迟清理，避免设备页/传输页常驻。
     var activeTasks: [TransferTask] {
@@ -80,20 +88,32 @@ final class AppState: ObservableObject {
         if storedId == nil { defaults.set(id, forKey: "lantransfer.deviceId") }
         self.selfDeviceId = id
 
+        // 别名优先级：设置页 Settings.deviceAlias > UserDefaults 兼容值 > 系统设备名。
+        // 旧实现只读 UserDefaults，导致设置页改的别名从未进广播。
+        let initialStore = SettingsStore()
+        self.settingsStore = initialStore
+        let initialSettings = initialStore.settings
+        self.settings = initialSettings
         let storedAlias = defaults.string(forKey: "lantransfer.alias") ?? ""
-        let name = storedAlias.isEmpty ? UIDevice.current.name : storedAlias
+        let configuredAlias = initialSettings.deviceAlias
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let alias = configuredAlias.isEmpty ? storedAlias : configuredAlias
+        let name = alias.isEmpty ? UIDevice.current.name : alias
         let device = Device(
-            deviceId: id, deviceName: name, deviceType: .mobile,
+            deviceId: id, deviceName: name, alias: alias, deviceType: .mobile,
             ip: AppState.localIPv4() ?? "", platform: "iOS"
         )
         self.selfDevice = device
         self.selfDeviceName = name
 
+        // 解析接收根目录 bookmark（security-scoped）；失败静默回退 App Documents。
+        let resolved = Self.resolveSaveRoot(from: initialSettings)
+        self.resolvedSaveRoot = resolved.root
+        self.resolvedSaveRootAccess = resolved.access
+
         self.registry = DeviceRegistry()
         self.discovery = DiscoveryManager(selfDevice: device, registry: registry)
         self.recordStore = TransferRecordStore()
-        self.settingsStore = SettingsStore()
-        self.settings = settingsStore.settings
 
         let chatStore = ChatMessageStore()
         self.chatManager = ChatManager(selfId: id, selfName: name, store: chatStore)
@@ -143,6 +163,9 @@ final class AppState: ObservableObject {
             guard let self else { return }
             self.records = self.recordStore.all
         }
+
+        // 接收根目录：用用户 bookmark 解析出的 scoped URL，nil 时 TransferManager 回退 Documents。
+        transferManager.saveRootProvider = { [weak self] in self?.resolvedSaveRoot }
 
         chatManager.$conversations
             .receive(on: DispatchQueue.main)
@@ -369,10 +392,20 @@ final class AppState: ObservableObject {
             folderOpenFailedPath = path
             return
         }
-        // 受支持方案：present UIDocumentPickerViewController（由 ContentView 响应），
-        // 不再用 shareddocuments:// 私有 scheme——iOS 14.6+/15+ 只拉起文件 App 但不跳转，
-        // 且 open() 返回 success=true 导致原回退分支永远不执行。
-        folderPickerRequest = targetURL
+        let root = resolvedSaveRoot ?? Self.documentsRoot()
+        let relative = Self.relativePath(from: root, to: targetURL)
+
+        if let scopedRoot = resolvedSaveRoot {
+            // 只有 security-scoped URL 才能让 UIDocumentPicker.directoryURL 生效
+            // （Apple 开发者论坛 thread 718369：裸路径被静默忽略）。
+            folderPickerRequest = scopedRoot.appendingPathComponent(relative, isDirectory: true)
+            folderLocationHint = nil
+        } else {
+            // 未配置保存目录：不假装能精确定位，明确给出相对路径提示。
+            folderLocationHint = "文件App → 我的iPhone → 章鱼快传"
+                + (relative.isEmpty ? "" : " → \(relative)")
+            folderOpenFailedPath = path
+        }
     }
 
     func refreshDevices() {
@@ -497,10 +530,54 @@ final class AppState: ObservableObject {
     func updateSettings(_ s: Settings) {
         settingsStore.update(s)
         settings = s
+
+        // 别名即时生效：同步本机设备 + 发现宣告 + 各 Core 的 HELLO 显示名。
+        let alias = s.deviceAlias.trimmingCharacters(in: .whitespacesAndNewlines)
+        let displayName = alias.isEmpty ? UIDevice.current.name : alias
+        selfDeviceName = displayName          // didSet -> applyAlias() 写 UserDefaults 兼容值
+        selfDevice.deviceName = displayName
+        selfDevice.alias = alias
+        discovery.updateSelfDevice(selfDevice)
+        transferManager.updateSelfDevice(selfDevice)
+        chatChannel.updateSelfDevice(selfDevice)
+
+        // 保存目录 bookmark 即时生效：释放旧作用域，解析新 bookmark。
+        resolvedSaveRootAccess?.stopAccessingSecurityScopedResource()
+        resolvedSaveRootAccess = nil
+        let resolved = Self.resolveSaveRoot(from: s)
+        resolvedSaveRoot = resolved.root
+        resolvedSaveRootAccess = resolved.access
     }
 
     private func applyAlias() {
         UserDefaults.standard.set(selfDeviceName, forKey: "lantransfer.alias")
+    }
+
+    /// 解析接收目录 bookmark 并取得 security-scoped 访问（需 App 生命周期内持有）。
+    private static func resolveSaveRoot(from settings: Settings) -> (root: URL?, access: URL?) {
+        guard let data = settings.saveDirBookmark else { return (nil, nil) }
+        var stale = false
+        guard let url = try? URL(
+            resolvingBookmarkData: data,
+            options: [.withSecurityScope, .withoutUI],
+            relativeTo: nil,
+            bookmarkDataIsStale: &stale
+        ) else { return (nil, nil) }
+        guard url.startAccessingSecurityScopedResource() else { return (nil, nil) }
+        // stale 时仍返回当前 URL；新 bookmark 由设置页重选或下次保存时刷新。
+        return (url, url)
+    }
+
+    private static func documentsRoot() -> URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+    }
+
+    /// target 相对 root 的路径（root 自身返回空串）。
+    private static func relativePath(from root: URL, to target: URL) -> String {
+        let rootPath = root.standardizedFileURL.path
+        let targetPath = target.standardizedFileURL.path
+        guard targetPath.hasPrefix(rootPath + "/") else { return "" }
+        return String(targetPath.dropFirst(rootPath.count + 1))
     }
 
     // MARK: - 聊天动作

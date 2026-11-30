@@ -117,6 +117,7 @@ func connectTcp(
     fileId: String? = nil,
     chunkIndex: Int? = nil,
     deviceId: String,
+    deviceName: String? = nil,
     features: [String] = [],
     timeoutMs: Int64 = Int64(CONNECT_TIMEOUT_MS)
 ) async throws -> TcpConnection {
@@ -173,7 +174,8 @@ func connectTcp(
         fileId: fileId,
         chunkIndex: chunkIndex,
         purpose: purpose,
-        features: features
+        features: features,
+        deviceName: deviceName
     )
     try await link.sendMessage(.hello, hello)
 

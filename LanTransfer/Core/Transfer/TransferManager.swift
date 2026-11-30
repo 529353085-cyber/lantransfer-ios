@@ -16,7 +16,9 @@ final class TransferManager: ObservableObject {
     @Published var incoming: IncomingRequest?
     @Published var notice: CompleteNotice?
 
-    let selfDevice: Device
+    /// 本机设备快照；用户在设置页改别名后由 AppState 调用 updateSelfDevice 同步，
+    /// 保证 HELLO.deviceName 用最新显示名。
+    var selfDevice: Device
     private let registry: DeviceRegistry
     private let settings: () -> Settings
     private let recordStore: TransferRecordStore
@@ -50,6 +52,13 @@ final class TransferManager: ObservableObject {
     /// 记录写入回调（由 AppState 装配，切回 MainActor 刷新 appState.records）。
     /// TransferRecordStore 无 Combine publisher，接收侧写盘后必须主动通知 UI。
     var onRecordAdded: (() -> Void)?
+
+    /// 接收根目录提供者（由 AppState 装配，返回 security-scoped bookmark 解析出的 URL）。
+    /// 返回 nil 时回退 App Documents 目录。
+    var saveRootProvider: (() -> URL?)?
+
+    /// 设置页改名后立即同步 HELLO.deviceName 使用的本机显示名。
+    func updateSelfDevice(_ device: Device) { selfDevice = device }
 
     func startServer(chatHandler: ((TcpConnection) -> Void)? = nil) throws {
         server.onControl = { [weak self] link in
@@ -168,7 +177,8 @@ final class TransferManager: ObservableObject {
     private func runSend(_ task: inout TransferTask, to device: Device) async throws {
         let link = try await connectTcp(
             host: device.ip, port: UInt16(device.tcpPort > 0 ? device.tcpPort : Int(TCP_PORT)),
-            channel: .control, purpose: "transfer", deviceId: selfDevice.deviceId
+            channel: .control, purpose: "transfer",
+            deviceId: selfDevice.deviceId, deviceName: selfDevice.displayName
         )
         defer { link.close() }
 
@@ -286,6 +296,7 @@ final class TransferManager: ObservableObject {
     ) async throws -> Int64 {
         let concurrency = max(1, min(MAX_CONCURRENCY, settings().concurrency))
         let deviceId = selfDevice.deviceId
+        let deviceName = selfDevice.displayName
         let port = UInt16(peer.tcpPort > 0 ? peer.tcpPort : Int(TCP_PORT))
         let path = file.localPath ?? ""
         let fileName = file.name
@@ -306,7 +317,8 @@ final class TransferManager: ObservableObject {
             let dataLink = try await connectTcp(
                 host: peer.ip, port: port,
                 channel: .data, purpose: "transfer", transferId: transferId,
-                fileId: file.fileId, chunkIndex: index, deviceId: deviceId
+                fileId: file.fileId, chunkIndex: index,
+                deviceId: deviceId, deviceName: deviceName
             )
             defer { dataLink.close() }
             var frame = FrameCodec.encodeDataHeader(DataHeader(
@@ -397,24 +409,39 @@ final class TransferManager: ObservableObject {
     /// 收到 TRANSFER_REQUEST：准备 part/目录，弹确认或静默接受，回 ACCEPT/REJECT。
     private func beginReceive(_ request: TransferRequestPayload, link: TcpConnection) async -> ReceiveState? {
         let cfg = settings()
-        // 通过 HELLO.deviceId 找到对端设备（注册表由发现层维护），找不到时用占位设备。
+        // 通过 HELLO.deviceId 找到对端设备；HELLO.deviceName（三端协议对齐）有值时优先，
+        // 这样即使 Bonjour 发现失败，传输/聊天列表也能显示对端真名。
         let peer: Device = {
             let helloId = link.hello?.deviceId ?? ""
-            if let found = registry.get(helloId) { return found }
-            return Device(
-                deviceId: helloId.isEmpty ? request.transferId : helloId,
-                deviceName: "对端设备", deviceType: .mobile, ip: link.peerAddress, platform: "unknown"
-            )
+            let helloName = link.hello?.deviceName ?? ""
+            var resolved: Device
+            if let found = registry.get(helloId) {
+                resolved = found
+            } else {
+                resolved = Device(
+                    deviceId: helloId.isEmpty ? request.transferId : helloId,
+                    deviceName: helloName.isEmpty ? "对端设备" : helloName,
+                    deviceType: .mobile, ip: link.peerAddress, platform: "unknown"
+                )
+            }
+            if !helloName.isEmpty {
+                // HELLO 名字优先于注册表快照（可能为旧别名）。
+                resolved.deviceName = helloName
+                resolved.alias = ""
+            }
+            return resolved
         }()
 
+        // 接收根目录：优先使用用户设置的 security-scoped bookmark，失败回退 App Documents。
+        let baseRoot = saveRootProvider?() ?? documentsURL()
         let saveRoot: URL
         if request.category == "CHAT_IMAGE" && cfg.chatAutoAcceptImages {
-            let chatDir = documentsURL()
+            let chatDir = baseRoot
                 .appendingPathComponent(CHAT_IMAGE_SUBDIR, isDirectory: true)
                 .appendingPathComponent(PathSanitizer.sanitizeFileName(peer.displayName), isDirectory: true)
             saveRoot = chatDir
         } else {
-            saveRoot = documentsURL()
+            saveRoot = baseRoot
         }
 
         guard let state = try? ReceiveState(

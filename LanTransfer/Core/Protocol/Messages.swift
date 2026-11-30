@@ -151,6 +151,33 @@ struct Settings: Codable {
     var deviceAlias: String = ""
     var tlsEnabled: Bool = false
     var chatAutoAcceptImages: Bool = true
+    /// 接收根目录的安全作用域 bookmark（UIDocumentPicker 选目录后生成）。
+    var saveDirBookmark: Data? = nil
+    /// bookmark 对应目录的显示名，仅用于 UI。
+    var saveDirDisplayName: String = ""
+
+    enum CodingKeys: String, CodingKey {
+        case saveDir, chunkSizeMB, concurrency, speedLimitKBps, deviceAlias,
+             tlsEnabled, chatAutoAcceptImages, saveDirBookmark, saveDirDisplayName
+    }
+
+    /// 自定义 init(from:) 会抑制合成的 init()，这里显式保留无参构造（调用点：SettingsStore/SettingsView/AppState）。
+    init() {}
+
+    /// 容错解码：所有字段用 decodeIfPresent + 默认值，兼容旧版本持久化 JSON
+    /// （新增 saveDirBookmark/saveDirDisplayName 时旧 JSON 缺 key 不能让整份设置解码失败）。
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        saveDir = try c.decodeIfPresent(String.self, forKey: .saveDir) ?? ""
+        chunkSizeMB = try c.decodeIfPresent(Int.self, forKey: .chunkSizeMB) ?? 4
+        concurrency = try c.decodeIfPresent(Int.self, forKey: .concurrency) ?? Int(DEFAULT_CONCURRENCY)
+        speedLimitKBps = try c.decodeIfPresent(Int.self, forKey: .speedLimitKBps) ?? 0
+        deviceAlias = try c.decodeIfPresent(String.self, forKey: .deviceAlias) ?? ""
+        tlsEnabled = try c.decodeIfPresent(Bool.self, forKey: .tlsEnabled) ?? false
+        chatAutoAcceptImages = try c.decodeIfPresent(Bool.self, forKey: .chatAutoAcceptImages) ?? true
+        saveDirBookmark = try c.decodeIfPresent(Data.self, forKey: .saveDirBookmark)
+        saveDirDisplayName = try c.decodeIfPresent(String.self, forKey: .saveDirDisplayName) ?? ""
+    }
 }
 
 /// 待用户确认的接收请求。
@@ -242,13 +269,15 @@ struct HelloPayload: Codable {
     var purpose: String? = nil
     /// 能力协商，如 ['CHAT']。
     var features: [String] = []
+    /// 对端显示名（alias 优先）。发现失败时聊天/传输仍能显示真名；旧端缺该字段时为 nil。
+    var deviceName: String? = nil
 
     enum CodingKeys: String, CodingKey {
-        case deviceId, channel, transferId, fileId, chunkIndex, purpose, features
+        case deviceId, channel, transferId, fileId, chunkIndex, purpose, features, deviceName
     }
 
     /// 保留成员初始化器语义。自定义 init(from:) 后 Swift 不再合成成员初始化器，
-    /// 这里显式声明，保证既有 7 参数构造调用点（TcpConnection.swift 发送 HELLO）不变。
+    /// 这里显式声明，保证既有构造调用点（TcpConnection.swift 发送 HELLO）不变。
     init(
         deviceId: String,
         channel: Channel,
@@ -256,7 +285,8 @@ struct HelloPayload: Codable {
         fileId: String? = nil,
         chunkIndex: Int? = nil,
         purpose: String? = nil,
-        features: [String] = []
+        features: [String] = [],
+        deviceName: String? = nil
     ) {
         self.deviceId = deviceId
         self.channel = channel
@@ -265,6 +295,7 @@ struct HelloPayload: Codable {
         self.chunkIndex = chunkIndex
         self.purpose = purpose
         self.features = features
+        self.deviceName = deviceName
     }
 
     /// 容错解码：合成 init(from:) 对"非 Optional 且带默认值"的字段（features）
@@ -280,6 +311,8 @@ struct HelloPayload: Codable {
         self.chunkIndex = try container.decodeIfPresent(Int.self, forKey: .chunkIndex)
         self.purpose = try container.decodeIfPresent(String.self, forKey: .purpose)
         self.features = try container.decodeIfPresent([String].self, forKey: .features) ?? []
+        // 旧端 HELLO 无 deviceName；容错解码避免整帧失败。
+        self.deviceName = try container.decodeIfPresent(String.self, forKey: .deviceName)
     }
 }
 

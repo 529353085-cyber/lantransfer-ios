@@ -203,18 +203,23 @@ private struct FileImportHostingView: View {
         }
         .fileImporter(
             isPresented: $showFileImporter,
-            // public.item 是抽象 UTType，真机会让「打开」按钮灰显；
-            // 用 .data + .content 覆盖普通文档，与 iOS 文件选择器行为一致。
-            allowedContentTypes: [.data, .content],
+            // public.item 是所有文件系统对象的根类型，覆盖全部文件（含未知/二进制类型）。
+            // 上轮改成 [.data, .content] 反而漏掉不 conform public.content 的常见文件。
+            allowedContentTypes: [.item],
             allowsMultipleSelection: true
         ) { result in
             switch result {
             case .success(let urls):
+                guard !urls.isEmpty else {
+                    appState.reportFileImportFailure("选择器未返回文件")
+                    return
+                }
                 appState.sendFiles(urls, to: currentDevice())
             case .failure(let error):
                 appState.reportFileImportFailure(error.localizedDescription)
+            } onCancellation: {
+                appState.reportFileImportFailure("已取消选择文件")
             }
-        }
         .fileImporter(
             isPresented: $showFolderImporter,
             allowedContentTypes: [.folder],
@@ -222,13 +227,16 @@ private struct FileImportHostingView: View {
         ) { result in
             switch result {
             case .success(let urls):
-                if let folder = urls.first {
-                    appState.sendFiles([folder], to: currentDevice())
+                guard let folder = urls.first else {
+                    appState.reportFileImportFailure("选择器未返回文件夹")
+                    return
                 }
+                appState.sendFiles([folder], to: currentDevice())
             case .failure(let error):
                 appState.reportFileImportFailure(error.localizedDescription)
+            } onCancellation: {
+                appState.reportFileImportFailure("已取消选择文件夹")
             }
-        }
     }
 
     /// 选择器弹出期间注册表可能已刷新，发送时取最新 IP，避免连到过期地址。
