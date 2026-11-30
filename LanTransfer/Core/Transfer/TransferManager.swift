@@ -47,6 +47,10 @@ final class TransferManager: ObservableObject {
     /// 聊天连接回调（由 AppState 装配 ChatChannel.handleIncoming）。
     var onChatConnection: ((TcpConnection) -> Void)?
 
+    /// 记录写入回调（由 AppState 装配，切回 MainActor 刷新 appState.records）。
+    /// TransferRecordStore 无 Combine publisher，接收侧写盘后必须主动通知 UI。
+    var onRecordAdded: (() -> Void)?
+
     func startServer(chatHandler: ((TcpConnection) -> Void)? = nil) throws {
         server.onControl = { [weak self] link in
             Task { await self?.handleControl(link) }
@@ -151,11 +155,14 @@ final class TransferManager: ObservableObject {
             task.errorMessage = error.localizedDescription
             for file in task.files {
                 recordStore.add(makeRecord(task, file, .failed, 0, ""))
+                onRecordAdded?()
             }
             await publishNotice(CompleteNotice(transferId: task.transferId, title: "发送失败", message: error.localizedDescription, success: false))
         }
         upsertTask(task)
         cleanupBundles(task.tempBundlePaths)
+        // 终态任务延迟清理，避免设备页/传输页无限累积已完成/失败任务。
+        scheduleTaskCleanup(task.transferId)
     }
 
     private func runSend(_ task: inout TransferTask, to device: Device) async throws {
@@ -263,6 +270,7 @@ final class TransferManager: ObservableObject {
         let elapsed = max(0.001, Double(Date().timeIntervalSince1970 * 1000) - Double(task.startedAt)) / 1000.0
         task.speedBps = Int64(Double(file.size) / elapsed)
         recordStore.add(makeRecord(task, file, .success, task.speedBps, file.localPath ?? ""))
+        onRecordAdded?()
         if task.category == .chatImage && !task.chatMsgId.isEmpty {
             chatManager.markImageSent(msgId: task.chatMsgId, transferId: transferId)
         }
@@ -454,6 +462,10 @@ final class TransferManager: ObservableObject {
         } else {
             try? await link.sendMessage(.transferReject, TransferDecisionPayload(transferId: request.transferId, reason: "用户拒绝"))
             receiveStates[request.transferId] = nil
+            // 拒绝也是终态：立即标记并清理，否则该任务以 .accepted 永久驻留设备页。
+            task.status = .rejected
+            upsertTask(task)
+            scheduleTaskCleanup(task.transferId)
             return nil
         }
     }
@@ -548,12 +560,14 @@ final class TransferManager: ObservableObject {
             let speed = Int64(Double(file.size) / elapsed)
             state.task.speedBps = speed
             recordStore.add(makeRecord(state.task, file, .success, speed, finalPath))
+            onRecordAdded?()
             if state.task.category == .chatImage && !state.task.chatMsgId.isEmpty {
                 chatManager.markImageReceived(msgId: state.task.chatMsgId, transferId: verify.transferId, localPath: finalPath)
             }
             if allDone {
                 state.task.status = .success
                 state.task.finishedAt = Int64(Date().timeIntervalSince1970 * 1000)
+                scheduleTaskCleanup(state.task.transferId)
             }
             upsertTask(state.task)
 
@@ -610,6 +624,8 @@ final class TransferManager: ObservableObject {
     }
 
     private func upsertTask(_ task: TransferTask) {
+        // 已取消任务不得被在途进度回调重新塞回列表（sendOneFile/addProgress 仍持有旧 task 值）。
+        if cancelled.contains(task.transferId) { return }
         if let index = tasks.firstIndex(where: { $0.transferId == task.transferId }) {
             tasks[index] = task
         } else {
@@ -623,7 +639,23 @@ final class TransferManager: ObservableObject {
         tasks[index].transferredBytes = min(cap, tasks[index].transferredBytes + bytes)
     }
 
-    func cancelTask(_ taskId: String) { cancelled.insert(taskId) }
+    func cancelTask(_ taskId: String) {
+        cancelled.insert(taskId)
+        guard let index = tasks.firstIndex(where: { $0.transferId == taskId }) else { return }
+        // 旧实现只把 id 插入 cancelled 集合，对已结束/在途任务 UI 毫无变化，
+        // 表现为「取消按钮点不了」。这里立即置终态并移出任务列表。
+        tasks[index].status = .cancelled
+        tasks.remove(at: index)
+    }
+
+    /// 终态任务延迟清理（3s 后读取通知/记录，设备页/传输页不再常驻历史任务）。
+    private func scheduleTaskCleanup(_ transferId: String) {
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            self?.deleteTasks([transferId])
+        }
+    }
+
     func deleteTasks(_ ids: Set<String>) { tasks.removeAll { ids.contains($0.transferId) } }
     func clearNotice() { notice = nil }
 }

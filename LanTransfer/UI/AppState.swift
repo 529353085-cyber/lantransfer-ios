@@ -29,6 +29,20 @@ final class AppState: ObservableObject {
     /// 系统「文件」App 打开失败时的兜底提示；原路径保留供“预览文件”使用。
     @Published var folderOpenFailedPath: String? = nil
 
+    /// 「所在文件夹」请求：由 ContentView 的 UIDocumentPickerViewController 响应。
+    /// 用受支持 API 替代私有 shareddocuments:// scheme（iOS 14.6+/15+ 只拉起文件 App 不跳转）。
+    @Published var folderPickerRequest: URL? = nil
+
+    /// 仅进行中的任务；终态任务由 TransferManager 延迟清理，避免设备页/传输页常驻。
+    var activeTasks: [TransferTask] {
+        tasks.filter { task in
+            switch task.status {
+            case .pending, .accepted, .transferring, .verifying: return true
+            case .success, .failed, .cancelled, .rejected: return false
+            }
+        }
+    }
+
     @Published var conversations: [ConversationSummary] = []
     @Published var chatMessages: [ChatMessage] = []
     @Published var activeConversationId: String? = nil
@@ -121,6 +135,14 @@ final class AppState: ObservableObject {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] in self?.notice = $0 }
             .store(in: &cancellables)
+
+        // 接收侧写记录后即时刷新（TransferRecordStore 无 Combine publisher）：
+        // 否则当前会话收到的记录不进入 appState.records，「记录」页搜不到，
+        // 必须重启 App 或再发送一次才出现。
+        transferManager.onRecordAdded = { [weak self] in
+            guard let self else { return }
+            self.records = self.recordStore.all
+        }
 
         chatManager.$conversations
             .receive(on: DispatchQueue.main)
@@ -334,7 +356,7 @@ final class AppState: ObservableObject {
         }
     }
 
-    /// 传输记录「打开」入口：普通文件在「文件」App 中定位到所在目录，文件夹整包直接打开该文件夹。
+    /// 传输记录「打开」入口：普通文件定位到所在目录，文件夹整包直接打开该文件夹。
     /// App 已开启 UIFileSharingEnabled，Documents 目录在「文件」→「我的 iPhone」→「章鱼快传」可见。
     func openContainingFolder(_ path: String, mime: String = "") {
         guard !path.isEmpty else { return }
@@ -343,26 +365,14 @@ final class AppState: ObservableObject {
         let exists = FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory)
         let openItself = mime == "application/x-lantransfer-folder" || (exists && isDirectory.boolValue)
         let targetURL = openItself ? fileURL : fileURL.deletingLastPathComponent()
-        guard FileManager.default.fileExists(atPath: targetURL.path) else { return }
-
-        // shareddocuments://<沙盒绝对路径> 会让系统「文件」App 打开指定目录（非预览文件本身）。
-        guard var components = URLComponents(url: targetURL, resolvingAgainstBaseURL: false) else {
+        guard FileManager.default.fileExists(atPath: targetURL.path) else {
             folderOpenFailedPath = path
             return
         }
-        components.scheme = "shareddocuments"
-        guard let folderURL = components.url else {
-            folderOpenFailedPath = path
-            return
-        }
-        UIApplication.shared.open(folderURL, options: [:]) { [weak self] success in
-            guard !success else { return }
-            Task { @MainActor [weak self] in
-                self?.folderOpenFailedPath = path
-                // 私有 scheme 失效时仍有可见反馈：普通文件直接预览（目录整包在回退方法内排除）。
-                self?.openFileFallback(path)
-            }
-        }
+        // 受支持方案：present UIDocumentPickerViewController（由 ContentView 响应），
+        // 不再用 shareddocuments:// 私有 scheme——iOS 14.6+/15+ 只拉起文件 App 但不跳转，
+        // 且 open() 返回 success=true 导致原回退分支永远不执行。
+        folderPickerRequest = targetURL
     }
 
     func refreshDevices() {
@@ -375,15 +385,14 @@ final class AppState: ObservableObject {
         isDiscovering = true
     }
 
-    /// shareddocuments 私有 scheme 失效时的回退：普通文件直接预览，目录整包保留原 alert 提示。
-    /// 放在 openContainingFolder 之外，避免目录打开主路径被误判为文档预览。
-    private func openFileFallback(_ path: String) {
-        guard !path.isEmpty else { return }
-        var isDirectory: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory) else { return }
-        // UIDocumentInteractionController 无法预览目录，文件夹整包仍靠 folderOpenFailedPath 提示。
-        guard !isDirectory.boolValue else { return }
-        openFile(path)
+    /// 文件选择器失败提示（供 FileImportHostingView 调用，避免 .failure 分支静默 break）。
+    func reportFileImportFailure(_ message: String) {
+        sendFailure("选择文件失败：\(message)")
+    }
+
+    /// 记录页 onAppear 兜底重载：接收/发送路径均有回调刷新，这里再兜一次底。
+    func reloadRecords() {
+        records = recordStore.all
     }
 
     /// 本地网络权限弹窗消失时，不同 iOS 版本并不保证触发 scenePhase 变化。

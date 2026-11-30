@@ -89,6 +89,7 @@ struct RecordsView: View {
                 Text("确定删除选中的 \(selectedIds.count) 条传输记录吗？此操作不可撤销。")
             }
         }
+        .onAppear { appState.reloadRecords() }
     }
 
     // MARK: - 筛选结果

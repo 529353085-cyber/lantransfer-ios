@@ -58,6 +58,11 @@ final class ReceiveState {
             ) else {
                 throw FrameError.invalidFrame("非法文件路径：\(file.name)")
             }
+            // P0：写块前必须先建好目标目录。此前 createDirectory 只在 finalize() 的
+            // SHA-256 校验之后执行（见下方 finalize 的普通文件分支），聊天图片子目录
+            // 与文件夹整包多层子目录在写 part 时尚不存在 → FileHandle(forWritingTo:)
+            // 抛错 → markBad → VERIFY 连续 3 轮必失败（HASH_MISMATCH）。
+            try FileManager.default.createDirectory(at: resolved.targetDir, withIntermediateDirectories: true)
             built[file.fileId] = Target(
                 file: file,
                 partPath: resolved.partPath,

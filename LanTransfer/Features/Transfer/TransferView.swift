@@ -21,26 +21,8 @@ struct TransferView: View {
                     .padding(.bottom, 6)
             }
             .navigationTitle("传输")
-            .alert("无法打开系统「文件」App", isPresented: Binding(
-                get: { appState.folderOpenFailedPath != nil },
-                set: { if !$0 { appState.folderOpenFailedPath = nil } }
-            )) {
-                Button("打开「文件」App") {
-                    if let url = URL(string: "shareddocuments://") {
-                        UIApplication.shared.open(url)
-                    }
-                    appState.folderOpenFailedPath = nil
-                }
-                Button("改为预览文件") {
-                    if let path = appState.folderOpenFailedPath { appState.openFile(path) }
-                    appState.folderOpenFailedPath = nil
-                }
-                Button("取消", role: .cancel) {
-                    appState.folderOpenFailedPath = nil
-                }
-            } message: {
-                Text("请到「文件」→「我的 iPhone」→「章鱼快传」查看接收目录，或改为预览该文件。")
-            }
+        // 「无法打开所在文件夹」alert 已移到 ContentView 全局 overlay，
+        // 保证从「记录」页点按时也有可见反馈（原 alert 只挂在传输页，记录页看不到）。
         }
     }
 
@@ -48,14 +30,14 @@ struct TransferView: View {
 
     private var activeTaskList: some View {
         Group {
-            if appState.tasks.isEmpty {
+            if appState.activeTasks.isEmpty {
                 EmptyStateView(
                     systemImage: "arrow.left.arrow.right",
                     title: "暂无进行中的传输",
                     message: "从设备页选择文件或文件夹开始传输"
                 )
             } else {
-                List(appState.tasks) { task in
+                List(appState.activeTasks) { task in
                     VStack(alignment: .leading, spacing: 8) {
                         HStack {
                             Image(systemName: task.direction == .send ? "arrow.up.circle" : "arrow.down.circle")

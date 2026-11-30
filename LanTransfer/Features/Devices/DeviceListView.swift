@@ -64,9 +64,9 @@ struct DeviceListView: View {
     var body: some View {
         NavigationStack {
             List {
-                if !appState.tasks.isEmpty {
+                if !appState.activeTasks.isEmpty {
                     Section("进行中的传输") {
-                        ForEach(appState.tasks) { task in
+                        ForEach(appState.activeTasks) { task in
                             DeviceTaskRow(task: task)
                         }
                     }
@@ -173,12 +173,74 @@ private struct DeviceTaskRow: View {
     }
 }
 
-private struct DeviceDetailView: View {
+/// 文件/文件夹选择器宿主：@State 放在独立子视图内，避免因 Device 列表刷新
+/// 导致 DeviceDetailView 重建时 showFileImporter/showFolderImporter 被重置，
+/// 出现「点打开后选择器直接消失且 completion 不回调」。
+private struct FileImportHostingView: View {
     @EnvironmentObject var appState: AppState
     let device: Device
 
     @State private var showFileImporter = false
     @State private var showFolderImporter = false
+
+    var body: some View {
+        VStack(spacing: 12) {
+            Button {
+                showFileImporter = true
+            } label: {
+                Label("发送文件", systemImage: "doc.badge.plus")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+
+            Button {
+                showFolderImporter = true
+            } label: {
+                Label("发送文件夹", systemImage: "folder.badge.plus")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.bordered)
+        }
+        .fileImporter(
+            isPresented: $showFileImporter,
+            // public.item 是抽象 UTType，真机会让「打开」按钮灰显；
+            // 用 .data + .content 覆盖普通文档，与 iOS 文件选择器行为一致。
+            allowedContentTypes: [.data, .content],
+            allowsMultipleSelection: true
+        ) { result in
+            switch result {
+            case .success(let urls):
+                appState.sendFiles(urls, to: currentDevice())
+            case .failure(let error):
+                appState.reportFileImportFailure(error.localizedDescription)
+            }
+        }
+        .fileImporter(
+            isPresented: $showFolderImporter,
+            allowedContentTypes: [.folder],
+            allowsMultipleSelection: false
+        ) { result in
+            switch result {
+            case .success(let urls):
+                if let folder = urls.first {
+                    appState.sendFiles([folder], to: currentDevice())
+                }
+            case .failure(let error):
+                appState.reportFileImportFailure(error.localizedDescription)
+            }
+        }
+    }
+
+    /// 选择器弹出期间注册表可能已刷新，发送时取最新 IP，避免连到过期地址。
+    private func currentDevice() -> Device {
+        appState.devices.first { $0.deviceId == device.deviceId } ?? device
+    }
+}
+
+private struct DeviceDetailView: View {
+    @EnvironmentObject var appState: AppState
+    let device: Device
+
     @State private var showChat = false
 
     var body: some View {
@@ -197,21 +259,7 @@ private struct DeviceDetailView: View {
             .padding(.top, 24)
 
             VStack(spacing: 12) {
-                Button {
-                    showFileImporter = true
-                } label: {
-                    Label("发送文件", systemImage: "doc.badge.plus")
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.borderedProminent)
-
-                Button {
-                    showFolderImporter = true
-                } label: {
-                    Label("发送文件夹", systemImage: "folder.badge.plus")
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.bordered)
+                FileImportHostingView(device: device)
 
                 Button {
                     openChat()
@@ -230,40 +278,9 @@ private struct DeviceDetailView: View {
         }
         .navigationTitle(device.displayName)
         .navigationBarTitleDisplayMode(.inline)
-        .fileImporter(
-            isPresented: $showFileImporter,
-            allowedContentTypes: [.item],
-            allowsMultipleSelection: true
-        ) { result in
-            switch result {
-            case .success(let urls):
-                appState.sendFiles(urls, to: currentDevice())
-            case .failure:
-                break
-            }
-        }
-        .fileImporter(
-            isPresented: $showFolderImporter,
-            allowedContentTypes: [.folder],
-            allowsMultipleSelection: false
-        ) { result in
-            switch result {
-            case .success(let urls):
-                if let folder = urls.first {
-                    appState.sendFiles([folder], to: currentDevice())
-                }
-            case .failure:
-                break
-            }
-        }
         .navigationDestination(isPresented: $showChat) {
             ChatView(peerId: device.deviceId, peerName: device.displayName)
         }
-    }
-
-    /// 选择器弹出期间注册表可能已刷新，发送时取最新 IP，避免连到过期地址。
-    private func currentDevice() -> Device {
-        appState.devices.first { $0.deviceId == device.deviceId } ?? device
     }
 
     private func openChat() {
