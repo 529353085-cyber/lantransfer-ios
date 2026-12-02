@@ -97,11 +97,17 @@ final class ChatManager: ObservableObject {
     // MARK: - 接收消息（由网络层调用）
 
     func receiveText(_ payload: ChatMessagePayload) {
+        // 目标校验：字段存在且明确指向别的设备时拒收；空串（旧包缺字段）放行兼容。
+        guard payload.toDeviceId.isEmpty || payload.toDeviceId == selfId else { return }
         // 去重：同一 msgId 不重复落库。
         guard !store.contains(msgId: payload.msgId) else { return }
+        // 会话 id 本地重算，不采信对端声明（与桌面 conversationIdFor 逐字一致）。
+        let storedConvId = payload.fromDeviceId.isEmpty
+            ? payload.conversationId
+            : ChatManager.conversationId(selfId, payload.fromDeviceId)
         let msg = ChatMessage(
             msgId: payload.msgId, fromDeviceId: payload.fromDeviceId,
-            toDeviceId: payload.toDeviceId, conversationId: payload.conversationId,
+            toDeviceId: payload.toDeviceId, conversationId: storedConvId,
             kind: "TEXT", text: String(payload.text.prefix(CHAT_MAX_TEXT_CHARS)),
             timestamp: payload.timestamp, state: "DELIVERED", outgoing: false
         )
@@ -109,10 +115,16 @@ final class ChatManager: ObservableObject {
     }
 
     func receiveImageMeta(_ payload: ChatImagePayload) -> (name: String, sha256: String, mime: String)? {
+        // 目标校验：字段存在且明确指向别的设备时拒收；空串（旧包缺字段）放行兼容。
+        guard payload.toDeviceId.isEmpty || payload.toDeviceId == selfId else { return nil }
         guard !store.contains(msgId: payload.msgId) else { return nil }
+        // 会话 id 本地重算，不采信对端声明（与桌面 conversationIdFor 逐字一致）。
+        let storedConvId = payload.fromDeviceId.isEmpty
+            ? payload.conversationId
+            : ChatManager.conversationId(selfId, payload.fromDeviceId)
         let msg = ChatMessage(
             msgId: payload.msgId, fromDeviceId: payload.fromDeviceId,
-            toDeviceId: payload.toDeviceId, conversationId: payload.conversationId,
+            toDeviceId: payload.toDeviceId, conversationId: storedConvId,
             kind: "IMAGE", timestamp: payload.timestamp, state: "DELIVERED", outgoing: false,
             imageName: payload.image.name, transferId: payload.transferId
         )

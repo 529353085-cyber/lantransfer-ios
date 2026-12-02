@@ -174,19 +174,18 @@ private struct DeviceTaskRow: View {
 }
 
 /// 文件/文件夹选择器宿主：@State 放在独立子视图内，避免因 Device 列表刷新
-/// 导致 DeviceDetailView 重建时 showFileImporter/showFolderImporter 被重置，
-/// 出现「点打开后选择器直接消失且 completion 不回调」。
+/// 导致 DeviceDetailView 重建时选择器状态被重置。
+/// 真 iPhone 上系统文件导入组件的 completion 不回调，改走 UIKit 文档选择器 delegate。
 private struct FileImportHostingView: View {
     @EnvironmentObject var appState: AppState
     let device: Device
 
-    @State private var showFileImporter = false
-    @State private var showFolderImporter = false
+    @State private var pickerKind: DocumentPickerHost.Kind? = nil
 
     var body: some View {
         VStack(spacing: 12) {
             Button {
-                showFileImporter = true
+                pickerKind = .files
             } label: {
                 Label("发送文件", systemImage: "doc.badge.plus")
                     .frame(maxWidth: .infinity)
@@ -194,45 +193,42 @@ private struct FileImportHostingView: View {
             .buttonStyle(.borderedProminent)
 
             Button {
-                showFolderImporter = true
+                pickerKind = .folder
             } label: {
                 Label("发送文件夹", systemImage: "folder.badge.plus")
                     .frame(maxWidth: .infinity)
             }
             .buttonStyle(.bordered)
+
+            Text("选择文件/文件夹后点右上角「打开」；进入文件夹后点「打开」即选中当前文件夹发送")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
         }
-        .fileImporter(
-            isPresented: $showFileImporter,
-            // public.item 是所有文件系统对象的根类型，覆盖全部文件（含未知/二进制类型）。
-            // 上轮改成 [.data, .content] 反而漏掉不 conform public.content 的常见文件。
-            allowedContentTypes: [.item],
-            allowsMultipleSelection: true
-        ) { result in
-            switch result {
-            case .success(let urls):
-                guard !urls.isEmpty else {
-                    appState.reportFileImportFailure("选择器未返回文件")
-                    return
+        .sheet(isPresented: Binding(
+            get: { pickerKind != nil },
+            set: { if !$0 { pickerKind = nil } }
+        )) {
+            if let kind = pickerKind {
+                DocumentPickerHost(kind: kind) { urls in
+                    pickerKind = nil
+                    switch kind {
+                    case .files:
+                        guard !urls.isEmpty else {
+                            appState.reportFileImportFailure("选择器未返回文件")
+                            return
+                        }
+                        appState.sendFiles(urls, to: currentDevice())
+                    case .folder:
+                        guard let folder = urls.first else {
+                            appState.reportFileImportFailure("选择器未返回文件夹")
+                            return
+                        }
+                        appState.sendFiles([folder], to: currentDevice())
+                    }
+                } onCancel: {
+                    pickerKind = nil
                 }
-                appState.sendFiles(urls, to: currentDevice())
-            case .failure(let error):
-                appState.reportFileImportFailure(error.localizedDescription)
-            }
-        }
-        .fileImporter(
-            isPresented: $showFolderImporter,
-            allowedContentTypes: [.folder],
-            allowsMultipleSelection: false
-        ) { result in
-            switch result {
-            case .success(let urls):
-                guard let folder = urls.first else {
-                    appState.reportFileImportFailure("选择器未返回文件夹")
-                    return
-                }
-                appState.sendFiles([folder], to: currentDevice())
-            case .failure(let error):
-                appState.reportFileImportFailure(error.localizedDescription)
             }
         }
     }

@@ -79,6 +79,9 @@ struct SettingsView: View {
                             .foregroundStyle(.secondary)
                     }
                     Button("选择保存目录") { showSaveDirPicker = true }
+                    Text("进入要保存的文件夹后，点右上角「打开」即选中该文件夹")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
 
                 Section {
@@ -102,13 +105,9 @@ struct SettingsView: View {
             .alert("已保存", isPresented: $showSaved) {
                 Button("好", role: .cancel) {}
             }
-            .fileImporter(
-                isPresented: $showSaveDirPicker,
-                allowedContentTypes: [.folder],
-                allowsMultipleSelection: false
-            ) { result in
-                switch result {
-                case .success(let urls):
+            .sheet(isPresented: $showSaveDirPicker) {
+                DocumentPickerHost(kind: .folder) { urls in
+                    showSaveDirPicker = false
                     guard let url = urls.first else {
                         appState.reportFileImportFailure("未返回目录")
                         return
@@ -133,8 +132,8 @@ struct SettingsView: View {
                     } catch {
                         appState.reportFileImportFailure(error.localizedDescription)
                     }
-                case .failure(let error):
-                    appState.reportFileImportFailure(error.localizedDescription)
+                } onCancel: {
+                    showSaveDirPicker = false
                 }
             }
         }

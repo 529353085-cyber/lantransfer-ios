@@ -482,7 +482,9 @@ struct ChatMessagePayload: Codable {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         self.msgId = try container.decode(String.self, forKey: .msgId)
         self.fromDeviceId = try container.decode(String.self, forKey: .fromDeviceId)
-        self.toDeviceId = try container.decode(String.self, forKey: .toDeviceId)
+        // toDeviceId 缺失（旧包）时解码为空串，接收侧据此放行兼容；
+        // 严格 decode 会让旧包整条静默丢包，与桌面端"缺字段兼容"策略不对称。
+        self.toDeviceId = try container.decodeIfPresent(String.self, forKey: .toDeviceId) ?? ""
         self.conversationId = try container.decode(String.self, forKey: .conversationId)
         self.kind = try container.decodeIfPresent(String.self, forKey: .kind) ?? "TEXT"
         self.text = try container.decode(String.self, forKey: .text)
@@ -538,7 +540,8 @@ struct ChatImagePayload: Codable {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         self.msgId = try container.decode(String.self, forKey: .msgId)
         self.fromDeviceId = try container.decode(String.self, forKey: .fromDeviceId)
-        self.toDeviceId = try container.decode(String.self, forKey: .toDeviceId)
+        // 与 ChatMessagePayload 对齐：旧包缺 toDeviceId 时解码为空串并放行兼容。
+        self.toDeviceId = try container.decodeIfPresent(String.self, forKey: .toDeviceId) ?? ""
         self.conversationId = try container.decode(String.self, forKey: .conversationId)
         self.kind = try container.decodeIfPresent(String.self, forKey: .kind) ?? "IMAGE"
         self.transferId = try container.decode(String.self, forKey: .transferId)

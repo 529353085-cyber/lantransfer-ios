@@ -11,7 +11,9 @@ import Foundation
 
 @MainActor
 final class ChatChannel {
-    private var connections: [String: TcpConnection] = [:]   // peerId -> 连接
+    // cacheKey(peer) -> 连接。键包含 deviceId+ip+port：IP 变化（DHCP/重连）后旧连接
+    // 自动失效，避免把发给 A 的消息送进旧的 B 连接导致错投。
+    private var connections: [String: TcpConnection] = [:]
     private var selfDevice: Device
 
     /// 设置页改名后由 AppState 同步，保证聊天 HELLO.deviceName 用最新显示名。
@@ -28,14 +30,23 @@ final class ChatChannel {
     /// 处理被动接受的聊天连接（对端主动连入，purpose=chat）。
     /// 与主动连接共用读循环语义，但不放入 connections（避免与主动连接混淆）。
     func handleIncoming(_ link: TcpConnection) {
+        // 被动连接不进入主动缓存：用一次性唯一 key，避免 readLoop 结束时
+        // 误删同一 deviceId 的主动连接。
+        let incomingKey = "incoming-\(UUID().uuidString)"
         Task { [weak self] in
-            await self?.readLoop(link: link, peerId: link.hello?.deviceId ?? "")
+            await self?.readLoop(link: link, cacheKey: incomingKey)
         }
+    }
+
+    /// 连接缓存键：deviceId + ip + tcpPort，IP 变化后旧连接不再命中。
+    private func cacheKey(_ peer: Device) -> String {
+        "\(peer.deviceId)|\(peer.ip)|\(peer.tcpPort > 0 ? peer.tcpPort : Int(TCP_PORT))"
     }
 
     /// 获取（或建立）到对端的聊天连接。
     private func connection(to peer: Device) async throws -> TcpConnection {
-        if let existing = connections[peer.deviceId] {
+        let key = cacheKey(peer)
+        if let existing = connections[key] {
             return existing
         }
         let link = try await connectTcp(
@@ -44,15 +55,15 @@ final class ChatChannel {
             deviceId: selfDevice.deviceId, deviceName: selfDevice.displayName,
             features: ["CHAT"]
         )
-        connections[peer.deviceId] = link
+        connections[key] = link
         // 启动接收循环。
         Task { [weak self] in
-            await self?.readLoop(link: link, peerId: peer.deviceId)
+            await self?.readLoop(link: link, cacheKey: key)
         }
         return link
     }
 
-    private func readLoop(link: TcpConnection, peerId: String) async {
+    private func readLoop(link: TcpConnection, cacheKey key: String) async {
         while true {
             do {
                 let env = try await link.reader.readFrame()
@@ -90,7 +101,10 @@ final class ChatChannel {
                 break
             }
         }
-        connections[peerId] = nil
+        // 仅在缓存里仍是这条连接时才清理，避免误删 IP 变化后新建的连接。
+        if connections[key] === link {
+            connections[key] = nil
+        }
         link.close()
     }
 
