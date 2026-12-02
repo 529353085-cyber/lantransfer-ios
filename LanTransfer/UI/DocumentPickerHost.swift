@@ -50,6 +50,7 @@ struct DocumentPickerHost: UIViewControllerRepresentable {
         }
 
         func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            print("[章鱼快传] didPick urls=\(urls.count)")
             onPick(urls)
         }
 

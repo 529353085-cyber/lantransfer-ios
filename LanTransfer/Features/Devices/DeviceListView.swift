@@ -181,6 +181,9 @@ private struct FileImportHostingView: View {
     let device: Device
 
     @State private var pickerKind: DocumentPickerHost.Kind? = nil
+    /// 已选中但待用户二次确认的发送内容，避免"点了没反应"的主观感受。
+    @State private var pendingSend: (urls: [URL], isFolder: Bool)? = nil
+    @State private var showSendConfirm = false
 
     var body: some View {
         VStack(spacing: 12) {
@@ -200,7 +203,11 @@ private struct FileImportHostingView: View {
             }
             .buttonStyle(.bordered)
 
-            Text("选择文件/文件夹后点右上角「打开」；进入文件夹后点「打开」即选中当前文件夹发送")
+            Text("请在「最近项目」或 iCloud Drive、其他 App 的目录中选择文件；App 自身的「章鱼快传」目录是空的，不能用来发送文件。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+            Text("请选择一个有内容的文件夹发送。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
@@ -214,23 +221,82 @@ private struct FileImportHostingView: View {
                     pickerKind = nil
                     switch kind {
                     case .files:
-                        guard !urls.isEmpty else {
-                            appState.reportFileImportFailure("选择器未返回文件")
+                        // 过滤目录类型的条目：接收目录本身是空文件夹，用户常误选它。
+                        var fileURLs: [URL] = []
+                        var skippedDirectoryCount = 0
+                        for url in urls {
+                            var isDirectory: ObjCBool = false
+                            let exists = FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory)
+                            if exists && isDirectory.boolValue {
+                                skippedDirectoryCount += 1
+                                continue
+                            }
+                            fileURLs.append(url)
+                        }
+                        guard !fileURLs.isEmpty else {
+                            if skippedDirectoryCount > 0 {
+                                appState.reportFileImportFailure("选中的是文件夹，请改用「发送文件夹」；App 自身的「章鱼快传」目录是接收目录，通常为空，不能用它发文件")
+                            } else {
+                                appState.reportFileImportFailure("选择器未返回文件")
+                            }
                             return
                         }
-                        appState.sendFiles(urls, to: currentDevice())
+                        let selectedFiles = fileURLs
+                        // 延后一拍再弹确认，避免与正在关闭的 sheet 冲突；pendingSend 先赋值。
+                        Task { @MainActor in
+                            pendingSend = (selectedFiles, false)
+                            showSendConfirm = true
+                        }
                     case .folder:
                         guard let folder = urls.first else {
                             appState.reportFileImportFailure("选择器未返回文件夹")
                             return
                         }
-                        appState.sendFiles([folder], to: currentDevice())
+                        // 空文件夹（排除 .DS_Store 等系统隐藏文件）没有可发送内容。
+                        let contents = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
+                        let visibleContents = contents.filter { !$0.hasPrefix(".") }
+                        guard !visibleContents.isEmpty else {
+                            appState.reportFileImportFailure("所选文件夹为空，没有可发送的内容；请选择一个有文件的文件夹")
+                            return
+                        }
+                        let selectedFolder = folder
+                        Task { @MainActor in
+                            pendingSend = ([selectedFolder], true)
+                            showSendConfirm = true
+                        }
                     }
                 } onCancel: {
                     pickerKind = nil
                 }
             }
         }
+        .alert("确认发送", isPresented: $showSendConfirm) {
+            Button("取消", role: .cancel) {
+                pendingSend = nil
+            }
+            Button("发送") {
+                if let pending = pendingSend {
+                    appState.sendFiles(pending.urls, to: currentDevice())
+                }
+                pendingSend = nil
+            }
+        } message: {
+            if let pending = pendingSend {
+                Text(confirmMessage(pending))
+            } else {
+                Text("确认发送")
+            }
+        }
+    }
+
+    /// 确认弹窗文案：让用户看清自己选了什么，消除"点了没反应"的主观感受。
+    private func confirmMessage(_ pending: (urls: [URL], isFolder: Bool)) -> String {
+        let deviceName = currentDevice().displayName
+        if pending.isFolder {
+            let name = pending.urls.first?.lastPathComponent ?? "文件夹"
+            return "发送文件夹「\(name)」到「\(deviceName)」"
+        }
+        return "已选 \(pending.urls.count) 个文件，发送到「\(deviceName)」"
     }
 
     /// 选择器弹出期间注册表可能已刷新，发送时取最新 IP，避免连到过期地址。

@@ -338,6 +338,7 @@ final class AppState: ObservableObject {
         // 视图传入的 Device 可能是切 WiFi 前的旧 IP 快照：发送前从 registry 取最新值，
         // 与聊天 peerDevice(for:) 保持一致；registry 取不到时才回退到传入值。
         let target = registry.get(device.deviceId) ?? device
+        print("[章鱼快传] sendFiles urls=\(urls.count) ip=\(target.ip)")
         guard !target.ip.isEmpty else {
             sendFailure("对方设备不在线，请到设备页刷新后重试")
             return

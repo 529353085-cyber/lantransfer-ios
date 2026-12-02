@@ -14,9 +14,32 @@ struct SettingsView: View {
 
     @State private var draft: Settings = Settings()
     @State private var showSaved = false
-    @State private var showSaveDirPicker = false
+    @State private var newFolderName = ""
+    @State private var dirListVersion = 0
+    @State private var folderNotice = ""
 
     private let chunkOptions = [1, 2, 4, 8, 16]
+
+    /// App 沙盒 Documents 根目录，在「文件」App 中显示为「章鱼快传」。
+    private var documentsRoot: URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+    }
+
+    /// App Documents 下的全部子目录名；dirListVersion 变化时重算，供新建后即时刷新。
+    private var subdirectories: [String] {
+        _ = dirListVersion
+        let fm = FileManager.default
+        guard let entries = try? fm.contentsOfDirectory(
+            at: documentsRoot,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) else { return [] }
+        return entries.compactMap { url -> String? in
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue else { return nil }
+            return url.lastPathComponent
+        }.sorted()
+    }
 
     var body: some View {
         NavigationStack {
@@ -58,9 +81,10 @@ struct SettingsView: View {
                 }
 
                 Section("保存位置") {
-                    Text("接收文件保存在此目录；未选择时使用 App Documents。")
+                    Text("未设置时，接收文件保存在 App 的「章鱼快传」目录，这是默认位置，无需设置。")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
+
                     if !draft.saveDirDisplayName.isEmpty {
                         HStack {
                             Image(systemName: "folder.fill")
@@ -74,14 +98,54 @@ struct SettingsView: View {
                             .font(.caption)
                         }
                     } else {
-                        Text("当前：默认（App Documents）")
+                        Text("当前：默认（章鱼快传 根目录）")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
-                    Button("选择保存目录") { showSaveDirPicker = true }
-                    Text("进入要保存的文件夹后，点右上角「打开」即选中该文件夹")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+
+                    // App 内自建目录列表，不依赖系统文件选择器。
+                    Button {
+                        draft.saveDirBookmark = nil
+                        draft.saveDirDisplayName = ""
+                        appState.updateSettings(draft)
+                    } label: {
+                        HStack {
+                            Image(systemName: "folder")
+                            Text("默认（章鱼快传 根目录）")
+                            Spacer()
+                            if draft.saveDirBookmark == nil {
+                                Image(systemName: "checkmark")
+                                    .foregroundStyle(Color.accentColor)
+                            }
+                        }
+                    }
+
+                    ForEach(subdirectories, id: \.self) { name in
+                        Button {
+                            selectDirectory(named: name)
+                        } label: {
+                            HStack {
+                                Image(systemName: "folder")
+                                Text(name)
+                                Spacer()
+                                if draft.saveDirDisplayName == name {
+                                    Image(systemName: "checkmark")
+                                        .foregroundStyle(Color.accentColor)
+                                }
+                            }
+                        }
+                    }
+
+                    HStack {
+                        TextField("新建子文件夹名称", text: $newFolderName)
+                            .onSubmit { createSubfolder() }
+                        Button("新建") { createSubfolder() }
+                    }
+                    if !folderNotice.isEmpty {
+                        Text(folderNotice)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                 }
 
                 Section {
@@ -90,6 +154,21 @@ struct SettingsView: View {
                         showSaved = true
                     }
                     .frame(maxWidth: .infinity)
+                }
+
+                Section {
+                    HStack {
+                        Text("版本")
+                        Spacer()
+                        Text(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0.10")
+                            .foregroundStyle(.secondary)
+                    }
+                    HStack {
+                        Text("构建")
+                        Spacer()
+                        Text(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "11")
+                            .foregroundStyle(.secondary)
+                    }
                 }
 
                 Section {
@@ -105,37 +184,52 @@ struct SettingsView: View {
             .alert("已保存", isPresented: $showSaved) {
                 Button("好", role: .cancel) {}
             }
-            .sheet(isPresented: $showSaveDirPicker) {
-                DocumentPickerHost(kind: .folder) { urls in
-                    showSaveDirPicker = false
-                    guard let url = urls.first else {
-                        appState.reportFileImportFailure("未返回目录")
-                        return
-                    }
-                    guard url.startAccessingSecurityScopedResource() else {
-                        appState.reportFileImportFailure("无法访问所选目录")
-                        return
-                    }
-                    defer { url.stopAccessingSecurityScopedResource() }
-                    do {
-                        // 注意：macOS 专有的安全作用域 bookmark 选项在 iOS 上不可用，
-                        // iOS 的 bookmark 天然携带 scoping，options 必须留空，否则 Codemagic 编译失败。
-                        let data = try url.bookmarkData(
-                            options: [],
-                            includingResourceValuesForKeys: nil,
-                            relativeTo: nil
-                        )
-                        draft.saveDirBookmark = data
-                        draft.saveDirDisplayName = url.lastPathComponent
-                        // 立即生效，避免用户还需再点「保存设置」。
-                        appState.updateSettings(draft)
-                    } catch {
-                        appState.reportFileImportFailure(error.localizedDescription)
-                    }
-                } onCancel: {
-                    showSaveDirPicker = false
-                }
-            }
+        }
+    }
+
+    /// 选中 App Documents 下的某个子目录作为保存位置，生成 bookmark 后立即生效。
+    private func selectDirectory(named name: String) {
+        let url = documentsRoot.appendingPathComponent(name, isDirectory: true)
+        do {
+            // 注意：macOS 专有的安全作用域选项在 iOS 上不可用，iOS bookmark 天然携带 scoping。
+            let data = try url.bookmarkData(
+                options: [],
+                includingResourceValuesForKeys: nil,
+                relativeTo: nil
+            )
+            draft.saveDirBookmark = data
+            draft.saveDirDisplayName = name
+            appState.updateSettings(draft)
+        } catch {
+            appState.reportFileImportFailure(error.localizedDescription)
+        }
+    }
+
+    /// 在 App Documents 下新建子文件夹，成功后刷新列表并给出可见提示。
+    private func createSubfolder() {
+        let name = newFolderName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else {
+            folderNotice = "请输入文件夹名称"
+            return
+        }
+        guard !name.contains("/") else {
+            folderNotice = "文件夹名称不能包含斜杠"
+            return
+        }
+        let target = documentsRoot.appendingPathComponent(name, isDirectory: true)
+        var isDir: ObjCBool = false
+        if FileManager.default.fileExists(atPath: target.path, isDirectory: &isDir) {
+            folderNotice = "同名文件夹已存在"
+            return
+        }
+        do {
+            try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
+            newFolderName = ""
+            dirListVersion += 1
+            folderNotice = "已创建文件夹「\(name)」"
+        } catch {
+            folderNotice = "创建失败：\(error.localizedDescription)"
+            appState.reportFileImportFailure(error.localizedDescription)
         }
     }
 
