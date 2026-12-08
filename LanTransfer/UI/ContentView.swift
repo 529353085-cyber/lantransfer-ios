@@ -33,8 +33,9 @@ struct ContentView: View {
                 .tabItem {
                     Label("聊天", systemImage: "bubble.left.and.bubble.right")
                 }
-                // 未读红点：0 时传 nil 隐藏，>0 显示具体条数（iOS 16 SwiftUI .badge(Int)）。
-                .badge(appState.totalUnreadCount > 0 ? appState.totalUnreadCount : nil)
+                // 未读红点：0 时传 nil 隐藏，>0 显示具体条数。
+                // 三元两侧都显式标注 Int?，避免 Swift 把 nil 推断到 Int 上下文导致编译失败。
+                .badge(appState.totalUnreadCount > 0 ? (appState.totalUnreadCount as Int?) : (nil as Int?))
 
             SettingsView()
                 .tabItem {
