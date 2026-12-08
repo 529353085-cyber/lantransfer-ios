@@ -33,9 +33,9 @@ struct ContentView: View {
                 .tabItem {
                     Label("聊天", systemImage: "bubble.left.and.bubble.right")
                 }
-                // 未读红点：0 时传 nil 隐藏，>0 显示具体条数。
-                // 三元两侧都显式标注 Int?，避免 Swift 把 nil 推断到 Int 上下文导致编译失败。
-                .badge(appState.totalUnreadCount > 0 ? (appState.totalUnreadCount as Int?) : (nil as Int?))
+                // 未读红点：SwiftUI .badge(Int) 传 0 时系统自动隐藏，>0 显示数字。
+                // 注意：此 API 参数是 Int 非 Optional，不要传 nil 或 Int?（历史 Codemagic 编译失败根因）。
+                .badge(appState.totalUnreadCount)
 
             SettingsView()
                 .tabItem {
