@@ -55,6 +55,11 @@ struct ChatView: View {
             // 打开会话：加载历史并清除未读角标。
             appState.openConversation(conversationId, peerId: peerId, peerName: peerName)
         }
+        .onDisappear {
+            // 离开会话：清空 activeConversationId，否则该会话 unread 被强制算 0，
+            // 离开后新到的消息无法计入未读红点。
+            appState.closeConversation()
+        }
     }
 }
 

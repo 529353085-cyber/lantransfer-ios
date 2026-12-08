@@ -84,6 +84,11 @@ struct SettingsView: View {
                     Text("未设置时，接收文件保存在 App 的「章鱼快传」目录，这是默认位置，无需设置。")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
+                    // 新用户目录列表为空时，不知道要先在下方新建子文件夹才能点选，
+                    // 表现即“设置不了保存目录”；此处显式引导操作路径。
+                    Text("若下方目录列表为空，请先在下方输入框新建子文件夹，再点选它即可设为保存位置。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
 
                     if !draft.saveDirDisplayName.isEmpty {
                         HStack {
@@ -160,13 +165,13 @@ struct SettingsView: View {
                     HStack {
                         Text("版本")
                         Spacer()
-                        Text(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0.10")
+                        Text(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0.12")
                             .foregroundStyle(.secondary)
                     }
                     HStack {
                         Text("构建")
                         Spacer()
-                        Text(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "11")
+                        Text(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "13")
                             .foregroundStyle(.secondary)
                     }
                 }

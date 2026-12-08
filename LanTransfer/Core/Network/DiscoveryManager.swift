@@ -4,7 +4,9 @@
 //
 //  设备发现：Bonjour（NetService 发布 + NetServiceBrowser 浏览）为主，
 //  UDP 45210 为辅（监听对端广播；iOS 禁止广播到 255.255.255.255，
-//  故发送侧仅尝试定向到本机子网广播地址，失败时静默忽略，不影响 Bonjour 主路径）。
+//  故发送侧先发本机子网定向广播，再对 registry 中已知对端逐一直播补投）。
+//  安卓 NSD 对单个服务只 resolve 一次、不续期，UDP 宣告是其唯一的持续续期来源，
+//  因此这里的宣告失败必须留日志，定时器也必须避开默认 RunLoop mode 的停摆。
 //
 //  与桌面 MdnsDiscovery.ts / UdpDiscovery.ts、Android NsdDiscovery.kt / UdpDiscovery.kt 对齐：
 //  - Bonjour 服务类型 _lantransfer._tcp，TXT 记录 info=<base64(JSON(MdnsDeviceInfo))>
@@ -56,9 +58,13 @@ final class DiscoveryManager: NSObject {
     /// UDP 宣告定时器只创建一次；刷新时复用，避免多个定时器叠加放大广播频率。
     private func ensureUdpTimer() {
         guard udpTimer == nil else { return }
-        udpTimer = Timer.scheduledTimer(withTimeInterval: Double(DISCOVER_INTERVAL_MS) / 1000.0, repeats: true) { [weak self] _ in
+        // 默认 mode 的 Timer 在滚动列表 / 拖拽追踪手势期间会被暂停，
+        // 而安卓端只能靠 UDP 宣告续期；显式加入 .common 保证手势期间仍按 2s 节拍宣告。
+        let timer = Timer(timeInterval: Double(DISCOVER_INTERVAL_MS) / 1000.0, repeats: true) { [weak self] _ in
             self?.announceUdp()
         }
+        RunLoop.main.add(timer, forMode: .common)
+        udpTimer = timer
     }
 
     /// iOS 14+ 本地网络权限变化后，旧的浏览器/发布器/监听器不会自动恢复，必须重建。
@@ -69,6 +75,8 @@ final class DiscoveryManager: NSObject {
     /// 本机 IP 变化后更新 TXT / UDP 宣告使用的地址（由 AppState 在网络切换时调用）。
     func updateSelfDevice(_ device: Device) {
         selfDevice = device
+        // 改名后必须同步 mDNS TXT，否则安卓端读到的仍是旧 deviceName（此前要刷新才生效）。
+        publishedService?.setTXTRecord(bonjourTxtData())
     }
 
     /// 用户手动刷新：不销毁已解析的 NetService 与浏览器（它们的地址缓存是设备列表的即时来源），
@@ -167,8 +175,8 @@ final class DiscoveryManager: NSObject {
         return nil
     }
 
-    /// iOS 禁止向 255.255.255.255 广播；尝试发往本机子网定向广播地址。
-    /// 失败静默忽略 —— 桌面/Android 的 UDP 监听 + Bonjour 仍能发现本端。
+    /// iOS 禁止向 255.255.255.255 广播；先发本机子网定向广播地址，
+    /// 再对 registry 中已知对端逐一直播补投，绕开部分路由器丢弃定向广播的问题。
     private func announceUdp() {
         let announce = DiscoveryAnnounce(
             type: .announce,
@@ -181,19 +189,46 @@ final class DiscoveryManager: NSObject {
             ts: Int64(Date().timeIntervalSince1970 * 1000)
         )
         guard let json = try? JSONEncoder().encode(announce) else { return }
-        guard let broadcastHost = subnetBroadcastAddress() else { return }
+        guard let broadcastHost = subnetBroadcastAddress() else {
+            print("[章鱼快传] UDP 宣告跳过：无可用子网广播地址")
+            return
+        }
+        sendUdpAnnounce(json, to: broadcastHost)
+
+        // 单播保活：安卓 NSD 只 resolve 一次，UDP 宣告是其唯一持续续期来源。
+        // 定时器在主 RunLoop 触发，这里读 registry.devices 是主线程安全快照。
+        let peerIps = Set(registry.devices.map(\.ip).filter {
+            isUsablePeerIp($0) && $0 != broadcastHost && $0 != selfDevice.ip
+        })
+        for ip in peerIps {
+            sendUdpAnnounce(json, to: ip)
+        }
+    }
+
+    /// 向单个 IPv4 目标投递一份 UDP 宣告，任何失败都留日志，避免再次静默。
+    private func sendUdpAnnounce(_ json: Data, to host: String) {
         let endpoint = NWEndpoint.hostPort(
-            host: NWEndpoint.Host(broadcastHost),
+            host: NWEndpoint.Host(host),
             port: NWEndpoint.Port(rawValue: UDP_DISCOVERY_PORT)!
         )
         let connection = NWConnection(to: endpoint, using: .udp)
         connection.stateUpdateHandler = { state in
-            if case .ready = state {
-                connection.send(content: json, completion: .contentProcessed { _ in
+            switch state {
+            case .ready:
+                connection.send(content: json, completion: .contentProcessed { error in
+                    if let error = error {
+                        print("[章鱼快传] UDP 宣告发送失败 \(host)：\(String(describing: error))")
+                    }
+                    // 断开 handler 对 connection 的强引用，避免每 2s 的连接累积泄漏。
+                    connection.stateUpdateHandler = nil
                     connection.cancel()
                 })
-            } else if case .failed = state {
+            case .failed(let error):
+                print("[章鱼快传] UDP 宣告失败 \(host)：\(String(describing: error))")
+                connection.stateUpdateHandler = nil
                 connection.cancel()
+            default:
+                break
             }
         }
         connection.start(queue: udpQueue)

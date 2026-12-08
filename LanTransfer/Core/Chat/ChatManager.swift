@@ -24,6 +24,12 @@ final class ChatManager: ObservableObject {
     private var pendingImagePaths: [String: (String, String)] = [:]
     private let lock = NSLock()
 
+    /// 全局未读数：所有会话中非本人发出且未 READ 的消息条数。
+    /// 不依赖 activeConversationId —— 离开会话后即使 id 残留也不会漏计。
+    var totalUnreadCount: Int {
+        messages.values.flatMap { $0 }.filter { !$0.outgoing && $0.state != "READ" }.count
+    }
+
     init(selfId: String, selfName: String, store: ChatMessageStore) {
         self.selfId = selfId
         self.selfName = selfName
@@ -64,6 +70,14 @@ final class ChatManager: ObservableObject {
             store.replaceAll(list)
             messages[id] = list.filter { $0.conversationId == id }.sorted { $0.timestamp < $1.timestamp }
         }
+        rebuildConversations()
+    }
+
+    /// 离开聊天页：清空活动会话并重建汇总。
+    /// 保证 rebuildConversations 不再把已离开会话的 unread 强制算 0，
+    /// 使新到的消息能被正常计入未读红点。
+    func closeConversation() {
+        activeConversationId = nil
         rebuildConversations()
     }
 

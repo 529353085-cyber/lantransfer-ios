@@ -54,6 +54,10 @@ final class AppState: ObservableObject {
     @Published var conversations: [ConversationSummary] = []
     @Published var chatMessages: [ChatMessage] = []
     @Published var activeConversationId: String? = nil
+    /// 全局未读消息数（所有会话中非本人发出且未 READ 的消息），用于聊天 tab 红点。
+    /// 直接由 ChatManager.totalUnreadCount 计算，不依赖 activeConversationId，
+    /// 避免离开会话后 activeConversationId 陈旧导致漏计。
+    @Published var totalUnreadCount: Int = 0
 
     /// 本机设备 id（稳定持久化）。
     let selfDeviceId: String
@@ -179,6 +183,9 @@ final class AppState: ObservableObject {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] in
                 self?.chatMessages = $0.values.flatMap { $0 }
+                // 未读总数直接取 ChatManager 的独立计算属性，不依赖 activeConversationId，
+                // 避免离开会话后 id 陈旧导致 tab 红点漏计。
+                self?.totalUnreadCount = self?.chatManager.totalUnreadCount ?? 0
             }
             .store(in: &cancellables)
 
@@ -557,22 +564,26 @@ final class AppState: ObservableObject {
         UserDefaults.standard.set(selfDeviceName, forKey: "lantransfer.alias")
     }
 
-    /// 解析接收目录 bookmark 并取得 security-scoped 访问（需 App 生命周期内持有）。
+    /// 解析接收目录 bookmark；无论是否 security-scoped 都返回有效 root。
+    /// 设置页生成的 bookmark 指向 App 沙盒 Documents 子目录（options: []，非 scoped），
+    /// 对这类 URL 调用 startAccessingSecurityScopedResource() 必返 false。
+    /// 旧实现在此 return (nil,nil)，导致 resolvedSaveRoot 永远为 nil、接收永远落 Documents 根。
+    /// 修法：root 恒返回解析出的 URL；仅当确实取得 scoped 访问时才返回可 stop 的 URL，
+    /// 以保证 start/stop 严格配对（非 scoped 时 access 为 nil，不做无谓 stop）。
     private static func resolveSaveRoot(from settings: Settings) -> (root: URL?, access: URL?) {
         guard let data = settings.saveDirBookmark else { return (nil, nil) }
         var stale = false
-        // 注意：macOS 专有的安全作用域解析选项在 iOS 上不可用，
-        // iOS 解析只需 .withoutUI；bookmark 自带的 scoping 仍使下面的
-        // startAccessingSecurityScopedResource() 有效。
+        // iOS 解析只需 .withoutUI；macOS 专有的安全作用域选项在 iOS 不可用。
         guard let url = try? URL(
             resolvingBookmarkData: data,
             options: [.withoutUI],
             relativeTo: nil,
             bookmarkDataIsStale: &stale
         ) else { return (nil, nil) }
-        guard url.startAccessingSecurityScopedResource() else { return (nil, nil) }
+        let scoped = url.startAccessingSecurityScopedResource()
         // stale 时仍返回当前 URL；新 bookmark 由设置页重选或下次保存时刷新。
-        return (url, url)
+        // 沙盒内目录无需 scope，scoped=false 时 root 仍有效，仅 access 置 nil。
+        return (url, scoped ? url : nil)
     }
 
     private static func documentsRoot() -> URL {
@@ -601,6 +612,14 @@ final class AppState: ObservableObject {
         if !peer.ip.isEmpty {
             Task { await chatChannel.sendReadAckForConversation(id: id, to: peer) }
         }
+    }
+
+    /// 离开聊天页：清空活动会话并重建会话汇总。
+    /// 关键：activeConversationId 陈旧会让 ChatManager.rebuildConversations 把该会话
+    /// unread 强制算 0，导致离开会话后新消息漏计红点；置 nil 后恢复正常计数。
+    func closeConversation() {
+        activeConversationId = nil
+        chatManager.closeConversation()
     }
 
     func sendText(_ text: String) {

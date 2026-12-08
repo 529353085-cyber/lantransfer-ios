@@ -221,30 +221,20 @@ private struct FileImportHostingView: View {
                     pickerKind = nil
                     switch kind {
                     case .files:
-                        // 过滤目录类型的条目：接收目录本身是空文件夹，用户常误选它。
-                        var fileURLs: [URL] = []
-                        var skippedDirectoryCount = 0
-                        for url in urls {
-                            var isDirectory: ObjCBool = false
-                            let exists = FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory)
-                            if exists && isDirectory.boolValue {
-                                skippedDirectoryCount += 1
-                                continue
-                            }
-                            fileURLs.append(url)
-                        }
-                        guard !fileURLs.isEmpty else {
-                            if skippedDirectoryCount > 0 {
-                                appState.reportFileImportFailure("选中的是文件夹，请改用「发送文件夹」；App 自身的「章鱼快传」目录是接收目录，通常为空，不能用它发文件")
-                            } else {
-                                appState.reportFileImportFailure("选择器未返回文件")
-                            }
+                        // 不再在 scope 外做 fileExists(isDirectory:) 过滤：
+                        // asCopy:false 返回的 security-scoped URL 此刻尚未 startAccessing，
+                        // 判断失准会把正常文件误清空。目录/文件区分交给
+                        // TransferManager.send（它已 startAccess 且按 isDir 分支打包）。
+                        guard !urls.isEmpty else {
+                            appState.reportFileImportFailure("选择器未返回文件")
                             return
                         }
-                        let selectedFiles = fileURLs
+                        let selectedFiles = urls
                         // 延后一拍再弹确认，避免与正在关闭的 sheet 冲突；pendingSend 先赋值。
                         Task { @MainActor in
                             pendingSend = (selectedFiles, false)
+                            // sheet dismiss 动画未结束就弹 alert 偶发被吞，等一拍再弹。
+                            try? await Task.sleep(nanoseconds: 250_000_000)
                             showSendConfirm = true
                         }
                     case .folder:
@@ -252,16 +242,15 @@ private struct FileImportHostingView: View {
                             appState.reportFileImportFailure("选择器未返回文件夹")
                             return
                         }
-                        // 空文件夹（排除 .DS_Store 等系统隐藏文件）没有可发送内容。
-                        let contents = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
-                        let visibleContents = contents.filter { !$0.hasPrefix(".") }
-                        guard !visibleContents.isEmpty else {
-                            appState.reportFileImportFailure("所选文件夹为空，没有可发送的内容；请选择一个有文件的文件夹")
-                            return
-                        }
+                        // 已删除 scope 外的空文件夹拦截：folder 是 security-scoped URL，
+                        // 此刻未 startAccessing，contentsOfDirectory(atPath:) 读不到内容，
+                        // 会把正常有内容的文件夹误判为空而拒绝发送。
+                        // 空/非空由 TransferManager 打包阶段自然处理。
                         let selectedFolder = folder
                         Task { @MainActor in
                             pendingSend = ([selectedFolder], true)
+                            // 与文件分支同理，等 sheet dismiss 完成再弹确认。
+                            try? await Task.sleep(nanoseconds: 250_000_000)
                             showSendConfirm = true
                         }
                     }
