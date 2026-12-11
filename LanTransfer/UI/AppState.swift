@@ -403,20 +403,12 @@ final class AppState: ObservableObject {
             folderOpenFailedPath = path
             return
         }
-        let root = resolvedSaveRoot ?? Self.documentsRoot()
-        let relative = Self.relativePath(from: root, to: targetURL)
-
-        if let scopedRoot = resolvedSaveRoot {
-            // 只有 security-scoped URL 才能让 UIDocumentPicker.directoryURL 生效
-            // （Apple 开发者论坛 thread 718369：裸路径被静默忽略）。
-            folderPickerRequest = scopedRoot.appendingPathComponent(relative, isDirectory: true)
-            folderLocationHint = nil
-        } else {
-            // 未配置保存目录：不假装能精确定位，明确给出相对路径提示。
-            folderLocationHint = "文件App → 我的iPhone → 章鱼快传"
-                + (relative.isEmpty ? "" : " → \(relative)")
-            folderOpenFailedPath = path
-        }
+        // BUGFIX: 原实现在 resolvedSaveRoot == nil（默认目录）时无条件
+        // folderOpenFailedPath = path，导致默认态点「所在文件夹」永远弹
+        // "无法打开"。文件与 targetURL (:402-405) 均已验证存在，一律走
+        // 受支持的 UIDocumentPicker 定位；App Documents 在「文件」App 可见。
+        folderPickerRequest = targetURL
+        folderLocationHint = nil
     }
 
     func refreshDevices() {

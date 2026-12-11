@@ -25,6 +25,12 @@ struct SettingsView: View {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
     }
 
+    /// 当前实际生效的保存位置完整路径（AppState 已在点击时即时解析 bookmark）。
+    /// 显示真路径而不是只显示显示名，避免用户误以为「设置没生效」。
+    private var effectiveSavePath: String {
+        appState.resolvedSaveRoot?.path ?? documentsRoot.path
+    }
+
     /// App Documents 下的全部子目录名；dirListVersion 变化时重算，供新建后即时刷新。
     private var subdirectories: [String] {
         _ = dirListVersion
@@ -84,6 +90,10 @@ struct SettingsView: View {
                     Text("未设置时，接收文件保存在 App 的「章鱼快传」目录，这是默认位置，无需设置。")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
+                    // Bug4：说明「保存位置」的真实作用范围，消除「默认=已设置」「改它能找到/发送已有文件」的误解。
+                    Text("注意：此设置只决定【以后接收】的文件存到哪里，不会移动已收到的文件，也不影响发送。要转发已收到的文件，请到「设备」页点「从已接收文件选择发送」。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                     // 新用户目录列表为空时，不知道要先在下方新建子文件夹才能点选，
                     // 表现即“设置不了保存目录”；此处显式引导操作路径。
                     Text("若下方目录列表为空，请先在下方输入框新建子文件夹，再点选它即可设为保存位置。")
@@ -99,6 +109,7 @@ struct SettingsView: View {
                                 draft.saveDirBookmark = nil
                                 draft.saveDirDisplayName = ""
                                 appState.updateSettings(draft)
+                                folderNotice = "已恢复默认：之后接收的文件会存到「章鱼快传」根目录"
                             }
                             .font(.caption)
                         }
@@ -108,11 +119,18 @@ struct SettingsView: View {
                             .foregroundStyle(.secondary)
                     }
 
+                    // 完整可读路径：让用户一眼确认设置是否真的生效（历史文件仍在根目录时不再误判）。
+                    Text("实际保存路径：\(effectiveSavePath)")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+
                     // App 内自建目录列表，不依赖系统文件选择器。
                     Button {
                         draft.saveDirBookmark = nil
                         draft.saveDirDisplayName = ""
                         appState.updateSettings(draft)
+                        folderNotice = "已恢复默认：之后接收的文件会存到「章鱼快传」根目录"
                     } label: {
                         HStack {
                             Image(systemName: "folder")
@@ -165,13 +183,13 @@ struct SettingsView: View {
                     HStack {
                         Text("版本")
                         Spacer()
-                        Text(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0.12")
+                        Text(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0.13")
                             .foregroundStyle(.secondary)
                     }
                     HStack {
                         Text("构建")
                         Spacer()
-                        Text(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "13")
+                        Text(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "14")
                             .foregroundStyle(.secondary)
                     }
                 }
@@ -205,6 +223,8 @@ struct SettingsView: View {
             draft.saveDirBookmark = data
             draft.saveDirDisplayName = name
             appState.updateSettings(draft)
+            // 即时可见反馈：点选后立刻告知设置成功与新落点，消除「设置没用」的错觉。
+            folderNotice = "已设为保存位置：「\(name)」，之后接收的文件会存到这里"
         } catch {
             appState.reportFileImportFailure(error.localizedDescription)
         }

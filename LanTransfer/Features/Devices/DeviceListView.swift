@@ -181,116 +181,114 @@ private struct FileImportHostingView: View {
     let device: Device
 
     @State private var pickerKind: DocumentPickerHost.Kind? = nil
-    /// 已选中但待用户二次确认的发送内容，避免"点了没反应"的主观感受。
-    @State private var pendingSend: (urls: [URL], isFolder: Bool)? = nil
-    @State private var showSendConfirm = false
+    /// 转发 App 内已接收文件的 App 内选择器（不依赖系统文件 App，规避真机点「打开」无回调）。
+    @State private var showReceived = false
 
     var body: some View {
         VStack(spacing: 12) {
-            Button {
-                pickerKind = .files
-            } label: {
-                Label("发送文件", systemImage: "doc.badge.plus")
-                    .frame(maxWidth: .infinity)
+            Button { pickerKind = .files } label: {
+                Label("发送文件", systemImage: "doc.badge.plus").frame(maxWidth: .infinity)
             }
             .buttonStyle(.borderedProminent)
 
-            Button {
-                pickerKind = .folder
-            } label: {
-                Label("发送文件夹", systemImage: "folder.badge.plus")
+            Button { pickerKind = .folder } label: {
+                Label("发送文件夹", systemImage: "folder.badge.plus").frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.bordered)
+
+            // Bug3：转发 App 沙盒内已接收的文件，不依赖系统文件 App。
+            Button { showReceived = true } label: {
+                Label("从已接收文件选择发送", systemImage: "tray.and.arrow.up")
                     .frame(maxWidth: .infinity)
             }
             .buttonStyle(.bordered)
 
-            Text("请在「最近项目」或 iCloud Drive、其他 App 的目录中选择文件；App 自身的「章鱼快传」目录是空的，不能用来发送文件。")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-            Text("请选择一个有内容的文件夹发送。")
+            Text("可选择「最近项目」/ iCloud Drive / 其他 App，也可选择「我的 iPhone → 章鱼快传」中已接收的文件。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
         }
-        .sheet(isPresented: Binding(
-            get: { pickerKind != nil },
-            set: { if !$0 { pickerKind = nil } }
-        )) {
+        // Bug1：去掉二次确认。旧实现在 sheet dismiss 的同一视图上 250ms 后弹 alert，
+        // SwiftUI presentation 状态机竞态会静默丢弃该 alert，表现为「点打开没反应」。
+        // 选择后直接 sendFiles；失败 notice 走 ContentView.swift 全局 alert，无此竞态。
+        .sheet(isPresented: Binding(get: { pickerKind != nil }, set: { if !$0 { pickerKind = nil } })) {
             if let kind = pickerKind {
                 DocumentPickerHost(kind: kind) { urls in
                     pickerKind = nil
-                    switch kind {
-                    case .files:
-                        // 不再在 scope 外做 fileExists(isDirectory:) 过滤：
-                        // asCopy:false 返回的 security-scoped URL 此刻尚未 startAccessing，
-                        // 判断失准会把正常文件误清空。目录/文件区分交给
-                        // TransferManager.send（它已 startAccess 且按 isDir 分支打包）。
-                        guard !urls.isEmpty else {
-                            appState.reportFileImportFailure("选择器未返回文件")
-                            return
-                        }
-                        let selectedFiles = urls
-                        // 延后一拍再弹确认，避免与正在关闭的 sheet 冲突；pendingSend 先赋值。
-                        Task { @MainActor in
-                            pendingSend = (selectedFiles, false)
-                            // sheet dismiss 动画未结束就弹 alert 偶发被吞，等一拍再弹。
-                            try? await Task.sleep(nanoseconds: 250_000_000)
-                            showSendConfirm = true
-                        }
-                    case .folder:
-                        guard let folder = urls.first else {
-                            appState.reportFileImportFailure("选择器未返回文件夹")
-                            return
-                        }
-                        // 已删除 scope 外的空文件夹拦截：folder 是 security-scoped URL，
-                        // 此刻未 startAccessing，contentsOfDirectory(atPath:) 读不到内容，
-                        // 会把正常有内容的文件夹误判为空而拒绝发送。
-                        // 空/非空由 TransferManager 打包阶段自然处理。
-                        let selectedFolder = folder
-                        Task { @MainActor in
-                            pendingSend = ([selectedFolder], true)
-                            // 与文件分支同理，等 sheet dismiss 完成再弹确认。
-                            try? await Task.sleep(nanoseconds: 250_000_000)
-                            showSendConfirm = true
-                        }
-                    }
-                } onCancel: {
-                    pickerKind = nil
-                }
+                    guard !urls.isEmpty else { appState.reportFileImportFailure("选择器未返回文件"); return }
+                    appState.sendFiles(urls, to: currentDevice())
+                } onCancel: { pickerKind = nil }
             }
         }
-        .alert("确认发送", isPresented: $showSendConfirm) {
-            Button("取消", role: .cancel) {
-                pendingSend = nil
-            }
-            Button("发送") {
-                if let pending = pendingSend {
-                    appState.sendFiles(pending.urls, to: currentDevice())
-                }
-                pendingSend = nil
-            }
-        } message: {
-            if let pending = pendingSend {
-                Text(confirmMessage(pending))
-            } else {
-                Text("确认发送")
-            }
+        .sheet(isPresented: $showReceived) {
+            ReceivedFilePickerView(device: currentDevice())
         }
-    }
-
-    /// 确认弹窗文案：让用户看清自己选了什么，消除"点了没反应"的主观感受。
-    private func confirmMessage(_ pending: (urls: [URL], isFolder: Bool)) -> String {
-        let deviceName = currentDevice().displayName
-        if pending.isFolder {
-            let name = pending.urls.first?.lastPathComponent ?? "文件夹"
-            return "发送文件夹「\(name)」到「\(deviceName)」"
-        }
-        return "已选 \(pending.urls.count) 个文件，发送到「\(deviceName)」"
     }
 
     /// 选择器弹出期间注册表可能已刷新，发送时取最新 IP，避免连到过期地址。
     private func currentDevice() -> Device {
         appState.devices.first { $0.deviceId == device.deviceId } ?? device
+    }
+}
+
+// MARK: - App 内「已接收文件」选择器（转发沙盒内文件）
+
+/// 直接列出 App Documents（文件App 中的「章鱼快传」）里的已接收文件，多选后直接发送。
+/// 系统 UIDocumentPicker 点「打开」在真机上存在不回调的情况，故转发已接收件走此入口；
+/// 选出的 URL 是 App 沙盒内普通文件（非 security-scoped），TransferManager 可正常读取。
+private struct ReceivedFilePickerView: View {
+    @EnvironmentObject var appState: AppState
+    let device: Device
+    @Environment(\.dismiss) private var dismiss
+    @State private var files: [URL] = []
+    @State private var selected: Set<String> = []
+
+    var body: some View {
+        NavigationStack {
+            List(files, id: \.path) { url in
+                HStack {
+                    Image(systemName: url.hasDirectoryPath ? "folder" : "doc")
+                    Text(url.lastPathComponent).lineLimit(1)
+                    Spacer()
+                    if selected.contains(url.path) {
+                        Image(systemName: "checkmark").foregroundStyle(Color.accentColor)
+                    }
+                }
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    if selected.contains(url.path) {
+                        selected.remove(url.path)
+                    } else {
+                        selected.insert(url.path)
+                    }
+                }
+            }
+            .navigationTitle("已接收文件")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("发送\(selected.isEmpty ? "" : "(\(selected.count))")") {
+                        let picked = files.filter { selected.contains($0.path) }
+                        dismiss()
+                        appState.sendFiles(picked, to: device)
+                    }
+                    .disabled(selected.isEmpty)
+                }
+            }
+            .onAppear {
+                let root = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+                let all = (try? FileManager.default.contentsOfDirectory(
+                    at: root,
+                    includingPropertiesForKeys: [.isDirectoryKey],
+                    options: [.skipsHiddenFiles]
+                )) ?? []
+                files = all.sorted {
+                    $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending
+                }
+            }
+        }
     }
 }
 
